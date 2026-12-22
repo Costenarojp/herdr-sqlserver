@@ -103,7 +103,7 @@ class SqlServerView extends View {
         const q = this.query();
         if (command === "focus") { q?.editor.focus(); this.wantsFocus = !this.current()?.connections; } // no editor on screen yet: connect() gives it the keyboard
         else if (command === "cancel") this.cancel(q);
-        else if (command === "history" || command === "saved") this.showPanel(command);
+        else if (command === "history" || command === "saved") this.showPanel(cx, command);
         else if (command === "explorer") this.toggleExplorer();
         else if (command === "blocking") this.blocking(cx);
         else if (command === "new") this.addQuery(cx, this.current());
@@ -692,8 +692,8 @@ class SqlServerView extends View {
       .when(wide && Boolean(catalog?.loading), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child("reading tables…")))
       .child(div().flex_1())
       .child(toggle("explorer-button", "Explorer", this.explorerOpen, () => this.toggleExplorer()))
-      .child(toggle("saved", "Saved", this.view === "saved", () => this.showPanel("saved")))
-      .child(toggle("history", "History", this.view === "history", () => this.showPanel("history")))
+      .child(toggle("saved", "Saved", this.view === "saved", (cx) => this.showPanel(cx, "saved")))
+      .child(toggle("history", "History", this.view === "history", (cx) => this.showPanel(cx, "history")))
       .when(wide, (el) => el.child(toggle("blocking", "Blocking", false, (cx) => this.blocking(cx))))
       .child(toggle("plan", "Plan", false, (cx) => this.request(cx, { plan: true })))
       .child(q.run

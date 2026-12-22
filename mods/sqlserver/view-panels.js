@@ -1,8 +1,7 @@
 // Questions before a run, what agents ask for, the history and the saved queries.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
-import * as fs from "fs/promises";
-import { theme, notify, readTextFile } from "herdr";
+import { theme, notify, readTextFile, writeTextFile, exec, window } from "herdr";
 import { classify } from "./sql.js";
 import { CONFIG_FILE } from "./config.js";
 import { oneLine } from "./format.js";
@@ -10,12 +9,29 @@ import { search } from "./history.js";
 import { button, field, mono, ago, store } from "./ui.js";
 
 const SAVED = ".herdr/sql";
+const psQuote = (text) => `'${text.replace(/'/g, "''")}'`;
+
+// fs/promises only reaches the app's own folders, so the project's go through a process.
+async function savedNames(dir) {
+  const r = window()?.platform === "windows"
+    ? await exec("powershell", ["-NoProfile", "-Command", `[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-ChildItem -LiteralPath ${psQuote(dir)} -Filter *.sql -File -Name -ErrorAction SilentlyContinue`], { timeout: 15000 })
+    : await exec("sh", ["-c", 'cd "$1" 2>/dev/null && ls -1', "list", dir], { timeout: 15000 });
+  return r.stdout.split(/\r?\n/).filter((n) => /\.sql$/i.test(n)).map((n) => n.slice(0, -4)).sort((a, b) => a.localeCompare(b));
+}
+
+async function makeFolder(dir) {
+  const r = window()?.platform === "windows"
+    ? await exec("powershell", ["-NoProfile", "-Command", `$ErrorActionPreference = 'Stop'; [void][IO.Directory]::CreateDirectory(${psQuote(dir)})`], { timeout: 15000 })
+    : await exec("mkdir", ["-p", dir], { timeout: 15000 });
+  if (r.code !== 0) throw new Error(r.stderr.trim() || `Could not make ${dir}`);
+}
+
 const fileName = (name) => name.replace(/[\\/:*?"<>|\x00-\x1f]+/g, "-").replace(/^[.\s]+|[.\s]+$/g, "").slice(0, 80);
 
 export default {
-  showPanel(view) {
+  showPanel(cx, view) {
     this.view = this.view === view ? "results" : view;
-    if (this.view === "saved") this.listSaved(this.current());
+    if (this.view === "saved") this.listSaved(cx, this.current());
     if (this.view === "history") this.search.focus();
   },
 
@@ -112,10 +128,9 @@ export default {
 
   // ---------- saved queries: .herdr/sql/*.sql in the project, to share through git ----------
 
-  listSaved(p) {
+  listSaved(cx, p) {
     if (!p) return;
-    fs.readdir(`${p.folder}/${SAVED}`).catch(() => [])
-      .then((names) => { p.saved = names.filter((n) => /\.sql$/i.test(n)).map((n) => n.slice(0, -4)).sort((a, b) => a.localeCompare(b)); });
+    cx.spawn(async (cx) => { p.saved = await savedNames(`${p.folder}/${SAVED}`).catch(() => p.saved ?? []); cx.notify(); });
   },
 
   nameQuery(q, { rename = false } = {}) {
@@ -151,11 +166,11 @@ export default {
           const why = q.file === name ? "the file changed since it was opened (open it again from Saved to see it)" : "there is already a query with that name";
           throw new Error(why);
         }
-        await fs.mkdir(`${p.folder}/${SAVED}`, { recursive: true });
-        await fs.writeFile(path, text);
+        if (there === null) await makeFolder(`${p.folder}/${SAVED}`);
+        await writeTextFile(path, text, there);
         Object.assign(q, { file: name, name, saved: text });
         this.keep(q);
-        this.listSaved(p);
+        this.listSaved(cx, p);
         notify({ title: "SQL Server", body: `Saved in ${SAVED}/${name}.sql`, level: "success", timeout: 2500 });
       } catch (e) { notify({ title: "SQL Server", body: `Not saved: ${e.message ?? e}`, level: "error" }); }
       q.editor.focus();

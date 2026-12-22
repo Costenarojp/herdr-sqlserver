@@ -9,7 +9,7 @@ import { plural } from "./format.js";
 import { button, toggle, field, mono } from "./ui.js";
 
 const ROW = 24;
-const KINDS = [["Tables", ["table"]], ["Views", ["view"]], ["Procedures", ["procedure"]], ["Functions", ["function", "table function"]]];
+const KINDS = [["Tables", ["table"]], ["Views", ["view"]], ["Procs", ["procedure"]], ["Functions", ["function", "table function"]]];
 const GLYPHS = { table: "▦", view: "▤", procedure: "▸", function: "ƒ", "table function": "ƒ" };
 
 const indexesSql = (o) => `SELECT i.name AS [index], i.type_desc AS type, i.is_unique, i.is_primary_key,
