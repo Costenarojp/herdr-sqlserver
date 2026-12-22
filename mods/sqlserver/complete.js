@@ -188,9 +188,10 @@ function joinConditions(ref, others) {
 export function aliasFor(name, taken) {
   const words = name.split(/[_\s]+|(?<=[a-z0-9])(?=[A-Z])/).filter(Boolean);
   const base = (words.map((w) => w[0]).join("").replace(/[^\p{L}]/gu, "") || "T").toUpperCase();
+  const cased = (alias) => (name === name.toLowerCase() ? alias.toLowerCase() : alias);
   const used = new Set(taken.map((t) => t.toUpperCase()));
-  if (!used.has(base) && !NOT_ALIAS.has(base) && !["AS", "IN", "IS", "BY", "TO", "OF"].includes(base)) return base;
-  for (let n = 2; ; n++) if (!used.has(base + n)) return base + n;
+  if (!used.has(base) && !NOT_ALIAS.has(base) && !["AS", "IN", "IS", "BY", "TO", "OF"].includes(base)) return cased(base);
+  for (let n = 2; ; n++) if (!used.has(base + n)) return cased(base + n);
 }
 
 // { from, to, typed, items: [{ label, insert, detail, kind }] } or null. `manual`: asked for with
@@ -425,4 +426,12 @@ export function resultLinks(sql, columns, catalog) {
     }
     return null;
   });
+}
+
+// The primary key of the one table a query reads, to tell its rows apart. [] when there are more.
+export function primaryKeyOf(sql, catalog) {
+  if (!catalog) return [];
+  const tokens = tokenize(sql);
+  const refs = tableRefs(tokens, catalog, localTables(tokens));
+  return refs.length === 1 ? refs[0].columns.filter((c) => c.pk).map((c) => c.name) : [];
 }

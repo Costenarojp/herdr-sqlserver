@@ -7,7 +7,13 @@
     { "title": "SQL Server: open in a tab", "command": "tab.new", "args": { "mod": "sqlserver", "name": "SQL" }, "group": "SQL Server", "words": "sql server database query console" },
     { "title": "SQL Server: peek", "command": "mod.open", "args": { "name": "sqlserver" }, "group": "SQL Server", "words": "sql server database query console" },
     { "title": "SQL Server: run the selection or everything", "command": "sqlserver.run", "group": "SQL Server", "words": "sql execute query" },
+    { "title": "SQL Server: run the statement at the cursor", "command": "sqlserver.statement", "group": "SQL Server", "words": "sql execute query current" },
+    { "title": "SQL Server: estimated plan", "command": "sqlserver.plan", "group": "SQL Server", "words": "sql execution showplan slow" },
     { "title": "SQL Server: cancel the query", "command": "sqlserver.cancel", "group": "SQL Server", "words": "sql stop query" },
-    { "title": "SQL Server: history", "command": "sqlserver.history", "group": "SQL Server", "words": "sql previous queries" }
+    { "title": "SQL Server: new query", "command": "sqlserver.new", "group": "SQL Server", "words": "sql tab" },
+    { "title": "SQL Server: explorer", "command": "sqlserver.explorer", "group": "SQL Server", "words": "sql tables columns procedures" },
+    { "title": "SQL Server: saved queries", "command": "sqlserver.saved", "group": "SQL Server", "words": "sql files" },
+    { "title": "SQL Server: history", "command": "sqlserver.history", "group": "SQL Server", "words": "sql previous queries" },
+    { "title": "SQL Server: who blocks whom", "command": "sqlserver.blocking", "group": "SQL Server", "words": "sql locks blocking sessions" }
   ]
 }

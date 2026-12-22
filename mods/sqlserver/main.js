@@ -5,52 +5,50 @@
 // what runs right away and what asks first. The password stays in the project's .env: the
 // runner reads it there, and this view never does.
 //
+// This file: the project, its query tabs, running, and the frame of the view. The parts:
+//   view-editor.js    the editor and its suggestions     view-explorer.js  tables and procedures
+//   view-results.js   grid, messages, copying            view-panels.js    history, saved, questions
+//
 // Props (optional): { folder } pins a project instead of following the shown space;
-// { sql } opens with that text in the editor (it is never run by itself).
+// { sql } opens a tab with that text (it is never run by itself).
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, EditorState, Editor, Scrollbar, v_virtual_list } from "gpui-base";
+import { v_flex, h_flex, InputState } from "gpui-base";
 import * as fs from "fs/promises";
-import {
-  appHome, theme, settings, spaces, panes, agents, hc, exec, run, notify, readTextFile, checking, nextCommand, props, window,
-} from "herdr";
-import { splitBatches, classify } from "./sql.js";
-import { loadConnections, CONFIG_FILE } from "./config.js";
-import { toMarkdown, toTsv, countLabel, errorText, agentPrompt, columnWidth, isNumeric, oneLine, grouped, plural } from "./format.js";
-import { remember, search } from "./history.js";
+import { appHome, theme, spaces, panes, agents, hc, exec, run, notify, readTextFile, checking, nextCommand, props, window } from "herdr";
+import { splitBatches, classify, runnableStatement, variablesOf, substitute, mentionsShowplan } from "./sql.js";
+import { loadConnections } from "./config.js";
+import { CATALOG_SQL, buildCatalog } from "./catalog.js";
+import { agentPrompt, columnWidth, AGENT_ROWS } from "./format.js";
+import { changeResults } from "./diff.js";
+import { planResults } from "./plan.js";
+import { takenRows } from "./grid.js";
+import { remember } from "./history.js";
+import { slash, zoom, hash, store, load, button, toggle, note } from "./ui.js";
+import editorView from "./view-editor.js";
+import explorerView from "./view-explorer.js";
+import resultsView from "./view-results.js";
+import panelsView from "./view-panels.js";
 
-const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const ROW = 25;
-const HEADER = 28;
-const GUTTER = 48;
-const MIN_COLUMN = 36;
-const MIN_PANE = 90;
 const MAX_EXEC_MS = 600000;
-const SHOWN_CELL = 300; // characters drawn in a cell; the row panel shows the rest
+const MIN_PANE = 90;
+const DIVIDER = 5;
+const REQUEST_MAX_AGE = 3600000;
+const PICKED_FOR_AGENT = 200;
+const KEYS = { "ctrl-enter": "run", f5: "run", "ctrl-shift-enter": "statement", "ctrl-l": "plan", "ctrl-s": "save", "ctrl-space": "suggest" };
+const LIST_KEYS = { up: "up", down: "down", tab: "tab", enter: "enter", escape: "close", left: "left", right: "right", pageup: "pageup", pagedown: "pagedown" };
+let bound = false; // key bindings belong to the app: once per load of this module
 
-const slash = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
-const mono = () => settings().font_family ?? "JetBrains Mono";
-const duration = (ms) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} s`);
-
-function hash(text) {
-  let h = 2166136261;
-  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
-  return (h >>> 0).toString(16).padStart(8, "0");
-}
-
-function ago(ms) {
-  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
-  return new Date(ms).toLocaleDateString();
-}
-
-function store(key, value) {
-  try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
-}
-function load(key) {
-  try { return JSON.parse(localStorage.getItem(key) ?? "null"); } catch { return null; }
-}
+export const BLOCKING_SQL = `SELECT r.session_id, r.blocking_session_id AS blocked_by, r.wait_type, r.wait_time / 1000 AS waiting_s, DB_NAME(r.database_id) AS [database],
+       s.login_name, s.host_name, s.program_name, r.command, LEFT(t.text, 500) AS running, LEFT(bt.text, 500) AS blocker_last_ran,
+       bs.login_name AS blocker_login, bs.host_name AS blocker_host, bs.program_name AS blocker_program, bs.open_transaction_count AS blocker_transactions
+FROM sys.dm_exec_requests r
+JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id
+OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) t
+LEFT JOIN sys.dm_exec_sessions bs ON bs.session_id = r.blocking_session_id
+LEFT JOIN sys.dm_exec_connections bc ON bc.session_id = r.blocking_session_id
+OUTER APPLY sys.dm_exec_sql_text(bc.most_recent_sql_handle) bt
+WHERE r.blocking_session_id <> 0
+ORDER BY r.wait_time DESC`;
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function placeOf(space) {
@@ -58,62 +56,73 @@ function placeOf(space) {
   return panes().find((p) => tabs.has(p.tab) && p.cwd)?.cwd || space.folder || "";
 }
 
-function button(id, text, action, { primary = false, danger = false, disabled = false } = {}) {
-  const t = theme();
-  return h_flex().id(id).h(28).px(11).items_center().rounded(7).flex_none().border_1()
-    .border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
-    .text_color(primary ? t.solid_foreground : danger ? t.blocked : t.foreground).text_size(12.5)
-    .when(disabled, (el) => el.opacity(0.45))
-    .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.85))
-      .on_click((e, cx) => { cx.stop_propagation(); action(cx, e); cx.notify(); }))
-    .child(text);
-}
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
-export default class SqlServerView extends View {
+class SqlServerView extends View {
   init(_props, cx) {
-    const t = theme();
     this.projects = new Map(); // key → project
     this.given = typeof props()?.sql === "string" ? props().sql : null;
-    this.shown = null;         // key of the project whose text is in the editor
     this.pending = null;       // a run waiting for the person's yes
-    this.view = "results";     // results | history
-    this.picking = false;      // the agent list is open
-    this.choosing = false;     // the connection list is open
-    this.gridHeight = 300;     // the grid's box, measured: a lazy list needs a definite height
-    this.resizing = null;      // {move(dx, dy), x, y} while a column or the split is dragged
+    this.asking = null;        // {{variables}} waiting for values
+    this.naming = null;        // {q, input, rename} while a query gets its name
+    this.view = "results";     // results | history | saved
+    this.menu = null;          // agents | copy | connections | {column}
+    this.suggest = null;       // the open list of suggestions (view-editor.js)
+    this.requests = [];        // what agents ask to run here
+    this.resizing = null;      // {move(dx, dy), x, y} while an edge is dragged
     this.editorHeight = Number(localStorage.getItem("sqlserver.editor-height")) || 220;
-    this.bodyHeight = 600;     // the editor and the results together, measured
-    this.before = null;        // the editor when ctrl went down (see runKey)
+    this.explorerWidth = Number(localStorage.getItem("sqlserver.explorer-width")) || 290;
+    this.explorerOpen = localStorage.getItem("sqlserver.explorer") === "1";
+    this.size = { width: 1000, height: 700 };
+    this.body = { width: 1000, height: 600 };  // editor and results together, measured
+    this.grid = { width: 800, height: 300 };   // the grid's box: a lazy list needs a definite height
     this.handle = cx.focus_handle();
-    this.editor = EditorState.new({
-      language: "sql", tab_size: 4, font_family: mono(), font_size: settings().font_size ?? 13,
-      syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6, boolean: t.ansi6, operator: t.ansi6 },
-    });
-    this.editor.on("change", (_e, cx) => { this.saveText(); cx.notify(); });
-    this.editor.on("submit", (e, cx) => { if (e?.secondary) { this.runKey(cx); cx.notify(); } });
-    this.search = InputState.new({ placeholder: "Search the history" });
-    this.search.on("change", (_e, cx) => cx.notify());
-    this.confirmName = InputState.new({ placeholder: "database name" });
-    this.confirmName.on("change", (_e, cx) => cx.notify());
+    const input = (placeholder, onChange = null) => {
+      const state = InputState.new({ placeholder });
+      state.on("change", (_e, cx) => { onChange?.(state.value()); cx.notify(); });
+      return state;
+    };
+    this.search = input("Search the history");
+    this.confirmName = input("database name");
+    this.filter = input("Filter rows: words, or column:value", (text) => { const r = this.shownResult(this.query()); if (r) r.filter = text; });
+    this.explorerSearch = input("Find a table, procedure or column");
     if (checking()) return;
 
-    // Follows the shown space, and shows the seconds of a running query.
+    if (!bound) {
+      bound = true;
+      cx.bind_keys([
+        ...Object.entries(KEYS).flatMap(([keystroke, name]) => ["SqlConsole", "SqlConsole > Input"].map((context) => ({ keystroke, action: `sqlserver_${name}`, context }))),
+        ...Object.entries(LIST_KEYS).map(([keystroke, name]) => ({ keystroke, action: `sqlserver_list_${name}`, context: "SqlSuggest > Input" })),
+      ]);
+    }
     cx.timer.every(1000, (cx) => { if (window()?.visible !== false) this.follow(cx); });
     this.follow(cx);
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
-        if (command === "focus") this.editor.focus();
-        else if (command === "run") this.request(cx);
-        else if (command === "cancel") this.cancel(this.current());
-        else if (command === "history") this.view = this.view === "history" ? "results" : "history";
+        const q = this.query();
+        if (command === "focus") { q?.editor.focus(); this.wantsFocus = !this.current()?.connections; } // no editor on screen yet: connect() gives it the keyboard
+        else if (command === "cancel") this.cancel(q);
+        else if (command === "history" || command === "saved") this.showPanel(command);
+        else if (command === "explorer") this.toggleExplorer();
+        else if (command === "blocking") this.blocking(cx);
+        else if (command === "new") this.addQuery(cx, this.current());
+        else this.act(command, cx);
         cx.notify();
       }
     });
   }
 
+  act(name, cx) {
+    if (name === "run") this.request(cx);
+    else if (name === "statement") this.request(cx, { statement: true });
+    else if (name === "plan") this.request(cx, { plan: true });
+    else if (name === "save") this.save(cx);
+    else if (name === "suggest") this.updateSuggest(this.query(), { manual: true });
+  }
+
   async close() {
-    for (const p of this.projects.values()) if (p.run) await fs.writeFile(`${p.run.path}.cancel`, "").catch(() => {});
+    for (const p of this.projects.values()) for (const q of p.queries) if (q.run) await fs.writeFile(`${q.run.path}.cancel`, "").catch(() => {});
   }
 
   // ---------- the project ----------
@@ -128,7 +137,10 @@ export default class SqlServerView extends View {
     let p = this.projects.get(key);
     if (!p) {
       const id = hash(key);
-      p = { key, id, folder, machine, connections: null, chosen: localStorage.getItem(`sqlserver.connection.${id}`), error: null, run: null, outcome: null, history: load(`sqlserver.history.${id}`) ?? [] };
+      p = {
+        key, id, folder, machine, connections: null, chosen: localStorage.getItem(`sqlserver.connection.${id}`), error: null,
+        queries: [], active: null, pins: [], catalogs: new Map(), saved: null, history: load(`sqlserver.history.${id}`) ?? [],
+      };
       this.projects.set(key, p);
     }
     p.name = pinned ? folder.split("/").pop() : space.name;
@@ -136,20 +148,28 @@ export default class SqlServerView extends View {
     return p;
   }
 
+  // The query tab shown. Null until follow() has read the project's tabs.
+  query(p = this.current()) {
+    return p?.queries.find((q) => q.id === p.active) ?? p?.queries[0] ?? null;
+  }
+
   follow(cx) {
     const p = this.current();
-    if (!p) return;
-    if (this.shown !== p.key) {
-      this.shown = null; // saveText must not write the old text to the new project
-      this.editor.set_value(this.given ?? localStorage.getItem(`sqlserver.text.${p.id}`) ?? "");
-      this.given = null;
-      this.shown = p.key;
-      this.pending = null;
-      this.picking = this.choosing = false;
+    if (!p || p.machine) return;
+    if (this.followed !== p.key) {
+      this.followed = p.key;
+      this.closeQuestions();
       cx.notify();
     }
-    if (!p.connections && !p.loading && !p.machine) this.connect(cx, p);
-    if (p.run) cx.notify();
+    this.syncQueries(cx, p);
+    if (!p.connections && !p.loading) this.connect(cx, p);
+    if (p.queries.some((q) => q.run)) cx.notify();
+    this.readRequests(cx, p);
+  }
+
+  closeQuestions() {
+    if (this.pending) this.dontRun();
+    this.asking = this.naming = this.menu = this.suggest = null;
   }
 
   // Reads the project's connections again (also from the connection list's Reload).
@@ -164,7 +184,9 @@ export default class SqlServerView extends View {
         p.error = e.message ?? String(e);
       }
       p.loading = false;
+      this.loadCatalog(cx, p);
       cx.notify();
+      if (this.wantsFocus) { this.wantsFocus = false; cx.timer.after(60, () => this.query()?.editor.focus()); }
     });
   }
 
@@ -172,116 +194,308 @@ export default class SqlServerView extends View {
     return p?.connections?.find((c) => c.name === p.chosen) ?? p?.connections?.[0] ?? null;
   }
 
-  choose(p, connection) {
+  choose(cx, p, connection) {
     p.chosen = connection.name;
     localStorage.setItem(`sqlserver.connection.${p.id}`, connection.name);
-    this.choosing = false;
-    this.pending = null; // it was asked for another server
+    this.closeQuestions(); // they were asked for another server
+    this.loadCatalog(cx, p);
   }
 
-  saveText() {
-    const p = this.projects.get(this.shown);
-    if (p) try { localStorage.setItem(`sqlserver.text.${p.id}`, this.editor.value()); } catch {}
+  // ---------- the catalog ----------
+
+  catalogOf(p) {
+    const c = this.connection(p);
+    return c ? p.catalogs.get(`${c.host}|${c.port}|${c.database}`) ?? null : null;
+  }
+
+  loadCatalog(cx, p, { again = false } = {}) {
+    const connection = this.connection(p);
+    if (!connection) return;
+    const key = `${connection.host}|${connection.port}|${connection.database}`;
+    const had = p.catalogs.get(key);
+    if (had?.loading || (had?.catalog && !again)) return;
+    const entry = { loading: true, catalog: had?.catalog ?? null, error: null };
+    p.catalogs.set(key, entry);
+    cx.spawn(async (cx) => {
+      try {
+        const o = await this.askServer(p, connection, { batches: splitBatches(CATALOG_SQL), maxRows: 200000, timeout: 60 });
+        const error = o.fatal ?? o.messages.find((m) => m.kind === "error")?.text;
+        if (error) throw new Error(error);
+        entry.catalog = buildCatalog(o.results);
+      } catch (e) {
+        entry.error = e.message ?? String(e);
+      }
+      entry.loading = false;
+      for (const q of p.queries) for (const r of q.outcome?.results ?? []) r.links = null;
+      cx.notify();
+    });
+  }
+
+  // ---------- query tabs ----------
+  // Each tab's text is its own localStorage entry, so two consoles on the same project share the
+  // tabs without writing over each other: an entry another copy changed is taken over here.
+
+  syncQueries(cx, p) {
+    const listKey = `sqlserver.tabs.${p.id}`;
+    let ids = load(listKey);
+    if (!ids?.length) {
+      const id = newId();
+      store(`sqlserver.query.${id}`, { name: "Query 1", text: localStorage.getItem(`sqlserver.text.${p.id}`) ?? "", file: null, saved: null }); // the text of versions with one editor
+      ids = [id];
+      store(listKey, ids);
+    }
+    const known = new Map(p.queries.map((q) => [q.id, q]));
+    p.queries = ids.map((id) => {
+      const raw = localStorage.getItem(`sqlserver.query.${id}`);
+      let q = known.get(id);
+      if (q && raw === q.raw) return q;
+      const data = load(`sqlserver.query.${id}`) ?? { name: "Query", text: "" };
+      if (!q) {
+        q = { id, tab: "messages", row: null, run: null, outcome: null };
+        q.editor = this.newEditor(q, data.text);
+      } else if (data.text !== q.text) {
+        q.quiet = true;
+        q.editor.set_value(data.text);
+        q.quiet = false;
+      }
+      Object.assign(q, data, { raw });
+      cx.notify();
+      return q;
+    });
+    for (const [id, q] of known) if (!ids.includes(id) && !q.run) q.editor.release();
+    if (!p.queries.some((q) => q.id === p.active)) p.active = load(`sqlserver.active.${p.id}`) ?? ids[0];
+    if (this.given !== null) {
+      const sql = this.given;
+      this.given = null;
+      this.addQuery(cx, p, { text: sql });
+    }
+  }
+
+  keep(q) {
+    const { name, text, file, saved } = q;
+    store(`sqlserver.query.${q.id}`, { name, text, file, saved });
+    q.raw = localStorage.getItem(`sqlserver.query.${q.id}`);
+  }
+
+  addQuery(cx, p, { text = "", name = null, file = null } = {}) {
+    if (!p) return null;
+    const empty = this.query(p);
+    let n = 1;
+    while (p.queries.some((q) => q.name === `Query ${n}`)) n++;
+    const q = { id: newId(), name: name ?? `Query ${n}`, text, file, saved: file ? text : null, tab: "messages", row: null, run: null, outcome: null };
+    q.editor = this.newEditor(q, text);
+    this.keep(q);
+    // An untouched tab gives its place to the new one.
+    const replace = text && empty && !empty.text.trim() && !empty.outcome && !empty.run && !empty.file;
+    p.queries = replace ? p.queries.map((x) => (x === empty ? q : x)) : [...p.queries, q];
+    if (replace) store(`sqlserver.query.${empty.id}`, null);
+    store(`sqlserver.tabs.${p.id}`, p.queries.map((x) => x.id));
+    this.showQuery(p, q);
+    return q;
+  }
+
+  showQuery(p, q) {
+    p.active = q.id;
+    store(`sqlserver.active.${p.id}`, q.id);
+    this.suggest = null;
+    this.menu = null;
+    this.showTab(q, q.tab);
+    q.editor.focus();
+  }
+
+  closeQuery(p, q) {
+    if (q.run) this.cancel(q);
+    // A text that was never saved stays in the history.
+    if (q.text.trim() && q.text !== q.saved) this.addHistory(p, { sql: q.text, connection: this.connection(p)?.name ?? "", at: Date.now(), mode: "draft" });
+    if (this.pending?.q === q) this.dontRun();
+    if (this.asking?.q === q) this.asking = null;
+    const at = p.queries.indexOf(q);
+    p.queries = p.queries.filter((x) => x !== q);
+    store(`sqlserver.query.${q.id}`, null);
+    store(`sqlserver.tabs.${p.id}`, p.queries.map((x) => x.id));
+    if (p.active === q.id && p.queries.length) this.showQuery(p, p.queries[Math.min(at, p.queries.length - 1)]);
+    this.suggest = null;
+  }
+
+  addHistory(p, entry) {
+    p.history = remember(load(`sqlserver.history.${p.id}`) ?? p.history, entry);
+    store(`sqlserver.history.${p.id}`, p.history);
   }
 
   // ---------- running ----------
 
-  // ctrl-enter reaches us after the editor handled it, maybe by typing a line break over the
-  // selection. The text and selection from when ctrl went down are put back first.
-  runKey(cx) {
-    const b = this.before;
-    if (b && b.shown === this.shown && this.editor.value() !== b.text) {
-      this.editor.set_value(b.text);
-      this.editor.set_selected_range(b.range);
+  // What to run: {sql, line, what}. The selection; or the statement at the cursor; or everything.
+  chosenSql(q, statement) {
+    const text = q.editor.value();
+    const range = q.editor.selected_range();
+    const start = Math.min(range.start, range.end), end = Math.max(range.start, range.end);
+    if (text.slice(start, end).trim()) return { sql: text.slice(start, end), line: text.slice(0, start).split("\n").length, what: "The selection" };
+    if (statement) {
+      const one = runnableStatement(text, start);
+      if (one) return { sql: one.sql, line: 1, what: "This statement" };
     }
-    this.request(cx);
+    return { sql: text, line: 1, what: "This" };
   }
 
-  // The selection, or everything: {sql, line}, line being where it starts in the editor.
-  chosenSql() {
-    const text = this.editor.value();
-    const { start, end } = this.editor.selected_range();
-    const selection = text.slice(Math.min(start, end), Math.max(start, end));
-    if (!selection.trim()) return { sql: text, line: 1, selected: false };
-    return { sql: selection, line: text.slice(0, Math.min(start, end)).split("\n").length, selected: true };
+  request(cx, { statement = false, plan = false } = {}) {
+    const p = this.current(), q = this.query(p);
+    if (!q || q.run || !this.connection(p)) return;
+    this.closeQuestions();
+    const { sql, line, what } = this.chosenSql(q, statement);
+    if (!splitBatches(sql).length) return;
+    const names = variablesOf(sql);
+    const job = { p, q, sql, line, what, plan };
+    if (!names.length) return this.consider(cx, job);
+    const values = load(`sqlserver.variables.${p.id}`) ?? {};
+    const fields = names.map((name) => {
+      const input = InputState.new({ placeholder: "a number, a text or NULL", value: values[name] ?? "" });
+      input.on("submit", (_e, cx) => { this.answerVariables(cx); cx.notify(); });
+      return { name, input };
+    });
+    this.asking = { ...job, fields };
+    fields[0].input.focus();
+  }
+
+  answerVariables(cx) {
+    const { fields, ...job } = this.asking;
+    const values = Object.fromEntries(fields.map((f) => [f.name, f.input.value()]));
+    store(`sqlserver.variables.${job.p.id}`, { ...load(`sqlserver.variables.${job.p.id}`), ...values });
+    this.asking = null;
+    this.consider(cx, { ...job, template: job.sql, sql: substitute(job.sql, values) });
   }
 
   // Runs a read right away; anything else waits for an answer in the banner.
-  request(cx) {
-    const p = this.current();
-    const connection = this.connection(p);
-    if (!connection || p.run || this.shown !== p.key) return;
-    const { sql, line, selected } = this.chosenSql();
-    const batches = splitBatches(sql).map((b) => ({ ...b, line: b.line + line - 1 }));
-    this.pending = null;
-    if (!batches.length) return;
-    const { level, reasons } = classify(sql);
-    const job = { p, connection, sql, batches, level, reasons, selected };
+  consider(cx, job) {
+    const connection = this.connection(job.p);
+    const batches = splitBatches(job.sql).map((b) => ({ ...b, line: b.line + job.line - 1 }));
+    const { level, reasons } = classify(job.sql);
+    Object.assign(job, { connection, batches, level, reasons });
+    if (job.plan) {
+      if (mentionsShowplan(job.sql)) return notify({ title: "SQL Server", body: "This text sets SHOWPLAN or NOEXEC itself: run it instead of asking for its plan.", level: "warning" });
+      return this.start(cx, job, "plan");
+    }
     if (level === "read") return this.start(cx, job, "rollback");
     this.confirmName.set_value("");
     this.pending = job;
   }
 
-  start(cx, job, mode) {
-    const { p, connection, sql, batches } = job;
+  dontRun() {
+    const q = this.pending?.q;
     this.pending = null;
-    if (p.run) return;
+    if (q?.request) this.answerRequest(q, "refused", "The person chose not to run it.");
+  }
+
+  // One process of runner.ps1. Resolves with its outcome; throws only when there is none.
+  async askServer(p, connection, { batches, mode = "rollback", maxRows = p.maxRows, timeout = p.timeout, maxCell = null, compare = false, current = {} }) {
     const dir = `${slash(appHome())}/data/sqlserver/run`;
-    const path = `${dir}/${p.id}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}.json`;
-    const current = p.run = { path, startedAt: Date.now(), cancelling: false };
+    const path = current.path ?? `${dir}/${newId()}.json`;
+    const { host, port, database, username, passwordKey, encrypt, trustCertificate, envFile } = connection;
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path, JSON.stringify({ host, port, database, username, passwordKey, encrypt, trustCertificate, envPath: `${p.folder}/${envFile}`, mode, timeout, maxRows, maxCell, compare, batches }));
+    try {
+      const runs = batches.reduce((n, b) => n + b.count, 0);
+      const r = await exec(window()?.platform === "windows" ? "powershell" : "pwsh",
+        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", `${slash(appHome())}/mods/sqlserver/runner.ps1`, path],
+        { timeout: Math.min(MAX_EXEC_MS, (timeout * runs + (compare ? 180 : 60)) * 1000) });
+      try { return JSON.parse(r.stdout); } catch { throw new Error((r.stderr || r.stdout).trim().slice(0, 1000) || `The runner ended with code ${r.code} and no answer`); }
+    } catch (e) {
+      await fs.unlink(path).catch(() => {});
+      await fs.writeFile(`${path}.cancel`, "").catch(() => {}); // it may still be running
+      throw e;
+    }
+  }
+
+  start(cx, job, mode, { compare = false } = {}) {
+    const { p, q, connection, sql } = job;
+    this.pending = null;
+    if (q.run) return;
+    const current = q.run = { path: `${slash(appHome())}/data/sqlserver/run/${newId()}.json`, startedAt: Date.now(), cancelling: false };
     this.view = "results";
-    this.picking = false;
-    p.history = remember(load(`sqlserver.history.${p.id}`) ?? p.history, { sql, connection: connection.name, at: Date.now(), mode });
-    store(`sqlserver.history.${p.id}`, p.history);
+    this.menu = this.suggest = null;
+    if (mode !== "plan" && !job.hidden) this.addHistory(p, { sql: (job.template ?? sql).trim(), connection: connection.name, at: Date.now(), mode });
     cx.spawn(async (cx) => {
       let outcome;
       try {
-        await fs.mkdir(dir, { recursive: true });
-        const { host, port, database, username, passwordKey, encrypt, trustCertificate, envFile } = connection;
-        await fs.writeFile(path, JSON.stringify({
-          host, port, database, username, passwordKey, encrypt, trustCertificate, envPath: `${p.folder}/${envFile}`,
-          mode, timeout: p.timeout, maxRows: p.maxRows, batches,
-        }));
-        const runs = batches.reduce((n, b) => n + b.count, 0);
-        const r = await exec(window()?.platform === "windows" ? "powershell" : "pwsh",
-          ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", `${slash(appHome())}/mods/sqlserver/runner.ps1`, path],
-          { timeout: Math.min(MAX_EXEC_MS, (p.timeout * runs + 60) * 1000) });
-        try { outcome = JSON.parse(r.stdout); } catch { throw new Error((r.stderr || r.stdout).trim().slice(0, 1000) || `The runner ended with code ${r.code} and no answer`); }
+        outcome = await this.askServer(p, connection, { batches: job.batches, mode, compare, current, ...(mode === "plan" ? { maxCell: 2000000 } : {}) });
       } catch (e) {
-        const unsure = mode !== "rollback" ? " It is not known whether the changes were saved: check before running it again." : "";
+        const unsure = ["commit", "direct"].includes(mode) ? " It is not known whether the changes were saved: check before running it again." : "";
         outcome = { fatal: `${e.message ?? e}${unsure}`, messages: [], results: [], ms: Date.now() - current.startedAt, ended: "unknown" };
-        await fs.unlink(path).catch(() => {});
-        await fs.writeFile(`${path}.cancel`, "").catch(() => {}); // it may still be running
       }
-      Object.assign(outcome, { sql, connection, mode, writes: job.level !== "read" || outcome.escaped, at: Date.now() });
-      for (const result of outcome.results) result.widths = result.columns.map((_c, i) => columnWidth(result, i, 7.3));
-      p.outcome = outcome;
-      const failed = outcome.fatal || outcome.escaped || outcome.messages.some((m) => m.kind === "error");
-      p.tab = outcome.results.length && !failed ? 0 : "messages";
-      p.row = null;
-      p.run = null;
+      q.run = null;
+      this.finish(cx, job, mode, outcome);
       cx.notify();
     });
   }
 
-  cancel(p) {
-    if (!p?.run || p.run.cancelling) return;
-    p.run.cancelling = true;
-    fs.writeFile(`${p.run.path}.cancel`, "").catch((e) => notify({ title: "SQL Server", body: `Could not cancel: ${e.message ?? e}`, level: "error" }));
+  finish(cx, job, mode, outcome) {
+    const { p, q, connection, sql } = job;
+    const say = (text) => outcome.messages.push({ kind: "info", number: 0, class: 0, line: 0, procedure: "", text });
+    if (mode === "plan") {
+      const plans = outcome.results.flatMap((r) => r.rows.flatMap((row) => { try { return planResults(row[0] ?? ""); } catch { return []; } }));
+      outcome.results = plans.map((r, i) => ({ ...r, title: `Plan ${i + 1}` }));
+      outcome.messages = outcome.messages.filter((m) => m.kind !== "count");
+      plans.forEach((r, i) => { for (const n of r.notes) say(`Plan ${i + 1}: ${n}`); });
+      if (!plans.length && !outcome.fatal && !outcome.messages.length) say("Nothing in it has a plan.");
+    }
+    let first = 0;
+    if (outcome.changes) {
+      const { results, notes } = changeResults(outcome.changes);
+      first = results.length ? outcome.results.length : 0;
+      outcome.results.push(...results);
+      notes.forEach(say);
+      if (!results.length && !outcome.changes.error && !outcome.fatal && !outcome.messages.some((m) => m.kind === "error")) say("No row ends up different.");
+    }
+    Object.assign(outcome, { sql, connection, mode, writes: mode !== "plan" && (job.level !== "read" || outcome.escaped), at: Date.now() });
+    for (const result of outcome.results) this.prepare(result);
+    q.outcome = outcome;
+    const failed = outcome.fatal || outcome.escaped || outcome.messages.some((m) => m.kind === "error");
+    const quiet = outcome.changes && !outcome.results.some((r) => r.marks);
+    q.row = null;
+    q.tab = null;
+    this.showTab(q, outcome.results.length && !failed && !quiet ? first : "messages");
+    if (q.request) this.answerRequest(q, failed ? "failed" : "done", this.promptFor(q, outcome.results[first] ?? null, q.request.rows ?? AGENT_ROWS));
+    const changedShape = ["commit", "direct"].includes(mode) && job.reasons?.some((r) => /^(CREATE|ALTER|DROP|SELECT INTO)/.test(r));
+    if (changedShape) this.loadCatalog(cx, p, { again: true });
   }
 
-  // Puts the cursor on an error's line, when the editor still has the text that failed.
-  goToLine(line) {
-    const text = this.editor.value();
-    let from = 0;
-    for (let n = 1; n < line; n++) {
-      const next = text.indexOf("\n", from);
-      if (next < 0) break;
-      from = next + 1;
-    }
-    const end = text.indexOf("\n", from);
-    this.editor.set_selected_range({ start: from, end: end < 0 ? text.length : end });
-    this.editor.focus();
+  prepare(result) {
+    result.widths = result.columns.map((_c, i) => columnWidth(result, i, 7.3));
+    result.filter = "";
+    result.sort = null;
+    result.picked = new Set();
+    return result;
+  }
+
+  // A query of the console's own, whose result joins the ones already shown.
+  side(cx, p, q, sql, title) {
+    const connection = q.outcome?.connection ?? this.connection(p);
+    if (!connection || q.siding) return;
+    q.siding = true;
+    cx.spawn(async (cx) => {
+      let error = null, results = [];
+      try {
+        const o = await this.askServer(p, connection, { batches: splitBatches(sql) });
+        error = o.fatal ?? o.messages.find((m) => m.kind === "error")?.text ?? null;
+        results = o.results;
+        if (!q.outcome) q.outcome = { ...o, results: [], messages: [], sql, connection, mode: "rollback", writes: false, at: Date.now() };
+      } catch (e) { error = e.message ?? String(e); }
+      q.siding = false;
+      if (error) notify({ title: "SQL Server", body: error, level: "error" });
+      else for (const r of results) q.outcome.results.push(Object.assign(this.prepare(r), { title, sql, side: true }));
+      if (!error && results.length) { this.view = "results"; this.showTab(q, q.outcome.results.length - 1); }
+      cx.notify();
+    });
+  }
+
+  blocking(cx) {
+    const p = this.current(), q = this.query(p);
+    if (q && !q.run && this.connection(p)) this.consider(cx, { p, q, sql: BLOCKING_SQL, line: 1, what: "This", hidden: true });
+  }
+
+  cancel(q) {
+    if (!q?.run || q.run.cancelling) return;
+    q.run.cancelling = true;
+    fs.writeFile(`${q.run.path}.cancel`, "").catch((e) => notify({ title: "SQL Server", body: `Could not cancel: ${e.message ?? e}`, level: "error" }));
   }
 
   // ---------- agents ----------
@@ -292,15 +506,21 @@ export default class SqlServerView extends View {
     return mine.length ? mine : all;
   }
 
-  shownResult(p) {
-    return typeof p.tab === "number" ? p.outcome?.results[p.tab] ?? null : null;
+  promptFor(q, result, limit) {
+    const o = q.outcome;
+    const outcome = o.fatal ? { ...o, messages: [...o.messages, { kind: "error", number: 0, class: 0, line: 0, procedure: "", text: o.fatal }] } : o;
+    return agentPrompt({ sql: result?.sql ?? o.sql, connection: o.connection, outcome, result, limit });
   }
 
-  send(p, agent) {
-    this.picking = false;
-    const o = p.outcome;
-    const outcome = o.fatal ? { ...o, messages: [...o.messages, { kind: "error", number: 0, class: 0, line: 0, procedure: "", text: o.fatal }] } : o;
-    const text = agentPrompt({ sql: o.sql, connection: o.connection, outcome, result: this.shownResult(p) ?? o.results[0] ?? null });
+  // Sends `text`, or the shown result (the picked rows, when there are any).
+  send(p, agent, text = null) {
+    this.menu = null;
+    if (text === null) {
+      const q = this.query(p);
+      const shown = this.shownResult(q) ?? q.outcome.results[0] ?? null;
+      const taken = shown ? takenRows(shown) : null;
+      text = this.promptFor(q, taken, shown?.picked.size ? PICKED_FOR_AGENT : AGENT_ROWS);
+    }
     hc(["send", agent.address, text]).then((r) => {
       if (r.code !== 0) return notify({ title: "SQL Server", body: (r.stderr || r.stdout).trim() || "Could not send it.", level: "error" });
       notify({ title: "SQL Server", body: `Sent to ${agent.app ?? agent.title}`, level: "success", timeout: 2500 });
@@ -308,304 +528,202 @@ export default class SqlServerView extends View {
     });
   }
 
-  copy(cx, text, what) {
-    cx.write_to_clipboard(text);
-    notify({ title: "SQL Server", body: `Copied ${what}`, level: "success", timeout: 1800 });
+  // What the `sqlserver ask` command left for this project (bin/sqlserver.js): a file per request in
+  // data/sqlserver/inbox. Nothing in it runs by itself: the person opens it, and it goes
+  // through the same questions as anything typed here.
+  readRequests(cx, p) {
+    if (this.readingRequests) return;
+    this.readingRequests = true;
+    const box = `${slash(appHome())}/data/sqlserver`;
+    cx.spawn(async (cx) => {
+      try {
+        const names = (await fs.readdir(`${box}/inbox`).catch(() => [])).filter((n) => n.endsWith(".json"));
+        const known = new Map(this.requests.map((r) => [r.id, r]));
+        const found = [];
+        for (const name of names) {
+          const id = name.slice(0, -5);
+          let r = known.get(id);
+          if (!r) {
+            try { r = { ...JSON.parse(await fs.readFile(`${box}/inbox/${name}`, "utf8")), id }; } catch { continue; } // still being written
+            if (typeof r.sql !== "string" || Date.now() - r.at > REQUEST_MAX_AGE) { await fs.unlink(`${box}/inbox/${name}`).catch(() => {}); continue; }
+          }
+          const folder = `${slash(r.folder).toLowerCase()}/`;
+          if (!folder.startsWith(`${p.folder.toLowerCase()}/`)) continue;
+          if (!r.shown) {
+            r.shown = true;
+            await fs.writeFile(`${box}/inbox/${id}.seen`, "").catch(() => {});
+            notify({ title: "SQL Server", body: `${r.from || "An agent"} asks to run a query`, level: "info", timeout: 6000 });
+          }
+          found.push(r);
+        }
+        if (found.map((r) => r.id).join() !== this.requests.map((r) => r.id).join()) cx.notify();
+        this.requests = found;
+      } finally {
+        this.readingRequests = false;
+      }
+    });
+  }
+
+  // Takes a request out of the inbox; false when another copy of the console already did.
+  async takeRequest(request) {
+    this.requests = this.requests.filter((r) => r !== request);
+    const box = `${slash(appHome())}/data/sqlserver/inbox/${request.id}`;
+    try { await fs.unlink(`${box}.json`); } catch { return false; }
+    await fs.unlink(`${box}.seen`).catch(() => {});
+    return true;
+  }
+
+  openRequest(cx, p, request, { start }) {
+    cx.spawn(async (cx) => {
+      if (!(await this.takeRequest(request))) return cx.notify();
+      const q = this.addQuery(cx, p, { text: request.sql, name: "From an agent" });
+      q.request = request;
+      if (start) this.request(cx);
+      cx.notify();
+    });
+  }
+
+  refuseRequest(cx, request) {
+    cx.spawn(async (cx) => {
+      if (await this.takeRequest(request)) this.answerRequest({ request }, "refused", "The person refused to run it.");
+      cx.notify();
+    });
+  }
+
+  answerRequest(q, state, text) {
+    const { id } = q.request;
+    q.request = null;
+    const dir = `${slash(appHome())}/data/sqlserver/outbox`;
+    fs.mkdir(dir, { recursive: true }).then(() => fs.writeFile(`${dir}/${id}.json`, JSON.stringify({ id, state, text })))
+      .catch((e) => notify({ title: "SQL Server", body: `Could not answer the agent: ${e.message ?? e}`, level: "error" }));
   }
 
   // ---------- drawing ----------
 
+  drag(e, move) {
+    this.resizing = { x: e.position.x, y: e.position.y, move };
+  }
+
+  paneHeight() {
+    return Math.max(MIN_PANE, Math.min(this.editorHeight, this.body.height - MIN_PANE));
+  }
+
   render() {
     const t = theme();
     const p = this.current();
-    const root = v_flex().id("sqlserver").size_full().min_h(0).bg(t.surface).text_color(t.foreground).text_size(13)
-      .track_focus(this.handle)
-      .on_modifiers_changed((e) => {
-        if (e.modifiers.control || e.modifiers.platform) this.before ??= { shown: this.shown, text: this.editor.value(), range: this.editor.selected_range() };
-        else this.before = null;
-      })
+    let root = v_flex().id("sqlserver").size_full().min_h(0).bg(t.surface).text_color(t.foreground).text_size(13)
+      .key_context("SqlConsole").track_focus(this.handle)
+      .on_size_change((size, cx) => { this.size = { width: size.width / zoom(), height: size.height / zoom() }; cx.notify(); })
       .on_key_down((e, cx) => {
-        if (e.key === "f5") this.request(cx);
-        else if (e.key === "escape" && (this.pending || this.picking || this.choosing)) { this.pending = null; this.picking = this.choosing = false; }
-        else return;
+        if (e.key !== "escape" || !(this.pending || this.asking || this.naming || this.menu)) return;
+        this.closeQuestions();
+        this.query(p)?.editor.focus();
         cx.stop_propagation();
         cx.notify();
       })
       .on_window_mouse_move((e, cx) => {
+        this.modifiers = e.modifiers;
         const r = this.resizing;
         if (!r) return;
         if (e.pressed_button !== "left") this.resizing = null;
-        else {
-          const zoom = settings().zoom ?? 1; // positions are window px
-          r.move((e.position.x - r.x) / zoom, (e.position.y - r.y) / zoom);
-        }
+        else r.move((e.position.x - r.x) / zoom(), (e.position.y - r.y) / zoom()); // positions are window px
         cx.notify();
       })
       .on_window_mouse_up("left", (_e, cx) => { if (this.resizing) { this.resizing = null; cx.notify(); } });
+    for (const name of new Set(Object.values(KEYS))) root = root.on_action(`sqlserver_${name}`, (_e, cx) => { this.act(name, cx); cx.notify(); });
     if (!p) return root.child(this.message("Open a space with a project folder to query its database."));
     if (p.machine) return root.child(this.message("This space is on another machine.", "The console reads the .env of projects on this computer only."));
     if (!p.connections) return root.child(this.message("Looking for the connection…"));
-    const connection = this.connection(p);
+    const connection = this.connection(p), q = this.query(p);
     if (!connection) return root.child(this.setup(p));
+    if (!q) return root.child(this.message("Opening…"));
+    const explorer = this.explorerOpen && this.size.width > 620;
+    const height = this.paneHeight();
+    const columns = h_flex().flex_1().min_h(0).items_start()
+      .when(explorer, (el) => el
+        .child(div().w(this.explorerWidth).h_full().flex_none().child(this.explorer(p, connection)))
+        .child(div().id("explorer-edge").w(DIVIDER).h_full().flex_none().cursor_col_resize().border_l(1).border_color(t.border).hover((s) => s.bg(t.accent))
+          .on_mouse_down("left", (e, cx) => {
+            cx.stop_propagation();
+            const width = this.explorerWidth;
+            this.drag(e, (dx) => {
+              this.explorerWidth = Math.round(Math.max(200, Math.min(width + dx, this.size.width - 400)));
+              localStorage.setItem("sqlserver.explorer-width", String(this.explorerWidth));
+            });
+          })))
+      .child(v_flex().id("body").relative().flex_1().min_w(0).h_full()
+        .on_size_change((size, cx) => { this.body = { width: size.width / zoom(), height: Math.floor(size.height / zoom()) }; cx.notify(); })
+        .child(this.editorPane(q, height))
+        .child(div().id("split").h(DIVIDER).flex_none().cursor_row_resize().border_t(1).border_color(t.border).hover((s) => s.bg(t.accent))
+          .on_mouse_down("left", (e, cx) => {
+            cx.stop_propagation();
+            this.drag(e, (_dx, dy) => {
+              this.editorHeight = Math.round(Math.max(MIN_PANE, Math.min(height + dy, this.body.height - MIN_PANE)));
+              localStorage.setItem("sqlserver.editor-height", String(this.editorHeight));
+            });
+          }))
+        .child(div().flex_1().min_h(0).child(this.view === "history" ? this.historyView(p) : this.view === "saved" ? this.savedView(p) : this.results(p, q)))
+        .when(this.suggest?.q === q, (el) => el.child(this.suggestions(height))));
     return root
-      .child(this.header(p, connection))
-      .when(this.choosing, (el) => el.child(this.connectionList(p, connection)))
-      .when(Boolean(p.error), (el) => el.child(this.note(p.error, t.blocked)))
-      .when(this.pending?.p === p, (el) => el.child(this.confirmation(this.pending)))
-      .child(v_flex().id("body").flex_1().min_h(0)
-        .on_size_change((size, cx) => { this.bodyHeight = Math.floor(size.height / (settings().zoom ?? 1)); cx.notify(); })
-        .child(div().id("sql-editor").h(this.paneHeight()).flex_none().bg(t.background).child(Editor.new(this.editor).size_full()))
-        .child(this.divider())
-        .child(div().flex_1().min_h(0).child(this.view === "history" ? this.historyView(p) : this.results(p))));
+      .child(this.header(p, q, connection))
+      .when(this.menu === "connections", (el) => el.child(this.connectionList(p, connection)))
+      .child(this.queryTabs(p, q))
+      .when(Boolean(p.error), (el) => el.child(note(p.error, t.blocked)))
+      .children(this.requests.slice(0, 2).map((r) => this.requestBanner(p, r, connection)))
+      .when(Boolean(this.naming), (el) => el.child(this.namingBar(p)))
+      .when(this.asking?.q === q, (el) => el.child(this.variablesForm(this.asking)))
+      .when(this.pending?.q === q, (el) => el.child(this.confirmation(this.pending)))
+      .child(columns);
   }
 
-  paneHeight() {
-    return Math.max(MIN_PANE, Math.min(this.editorHeight, this.bodyHeight - MIN_PANE));
-  }
-
-  divider() {
-    const t = theme();
-    return div().id("split").h(5).flex_none().cursor_row_resize().border_t(1).border_color(t.border).hover((s) => s.bg(t.accent))
-      .on_mouse_down("left", (e, cx) => {
-        cx.stop_propagation();
-        const height = this.paneHeight();
-        this.resizing = { x: e.position.x, y: e.position.y, move: (_dx, dy) => {
-          this.editorHeight = Math.round(Math.max(MIN_PANE, Math.min(height + dy, this.bodyHeight - MIN_PANE)));
-          localStorage.setItem("sqlserver.editor-height", String(this.editorHeight));
-        } };
-      });
-  }
-
-  message(text, hint) {
-    const t = theme();
-    return v_flex().flex_1().items_center().justify_center().gap(6).p(24)
-      .child(div().text_size(13.5).text_color(t.muted).whitespace_normal().child(text))
-      .when(Boolean(hint), (el) => el.child(div().text_size(12).text_color(t.dim).whitespace_normal().child(hint)));
-  }
-
-  note(text, color) {
-    const t = theme();
-    return div().px(12).py(7).flex_none().text_size(12.5).text_color(color).bg(t.background).border_b(1).border_color(t.border).whitespace_normal().child(text);
-  }
-
-  setup(p) {
-    const t = theme();
-    return v_flex().flex_1().p(20).gap(10)
-      .child(div().text_size(14).font_semibold().child("No SQL Server connection found"))
-      .when(Boolean(p.error), (el) => el.child(div().text_color(t.blocked).whitespace_normal().child(p.error)))
-      .child(div().text_color(t.muted).whitespace_normal().child(`Looked in ${p.folder} for a .env with DB_CONNECTION=sqlsrv, DB_HOST, DB_DATABASE, DB_USERNAME and DB_PASSWORD, and for ${CONFIG_FILE} (see the README).`))
-      .child(h_flex().child(button("reload", p.loading ? "Looking…" : "Look again", (cx) => this.connect(cx, p), { primary: true, disabled: p.loading })));
-  }
-
-  riskTag(connection) {
-    const t = theme();
-    if (connection.risk === "development") return null;
-    const color = connection.risk === "production" ? t.blocked : t.working;
-    return div().flex_none().px(6).rounded(4).border_1().border_color(color).text_color(color).text_size(11).font_semibold()
-      .child(connection.risk === "production" ? "PRODUCTION" : "not marked as development");
-  }
-
-  header(p, connection) {
+  header(p, q, connection) {
     const t = theme();
     const tag = this.riskTag(connection);
-    return h_flex().h(44).px(12).gap(8).items_center().flex_none().bg(t.chrome).border_b(1).border_color(t.border)
-      .child(div().flex_none().text_size(14).font_semibold().child("SQL Server"))
+    const wide = this.size.width > 900;
+    const catalog = this.catalogOf(p);
+    return h_flex().h(44).px(12).gap(6).items_center().flex_none().bg(t.chrome).border_b(1).border_color(t.border)
+      .when(wide, (el) => el.child(div().flex_none().text_size(14).font_semibold().child("SQL Server")))
       .child(h_flex().id("connection").min_w(0).h(28).px(9).gap(6).items_center().rounded(7).border_1().border_color(t.input).cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { this.choosing = !this.choosing; cx.notify(); })
+        .on_click((_e, cx) => { this.menu = this.menu === "connections" ? null : "connections"; cx.notify(); })
         .child(div().flex_none().text_size(12.5).font_semibold().child(connection.database || "(default database)"))
         .child(div().min_w(0).truncate().text_size(12).text_color(t.dim).child(connection.host))
         .child(div().flex_none().text_size(11).text_color(t.dim).child("▾")))
       .when(Boolean(tag), (el) => el.child(tag))
+      .when(wide && Boolean(catalog?.loading), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child("reading tables…")))
       .child(div().flex_1())
-      .child(button("history", this.view === "history" ? "Results" : "History", () => { this.view = this.view === "history" ? "results" : "history"; }))
-      .child(p.run
-        ? button("cancel", p.run.cancelling ? "Cancelling…" : "Cancel", () => this.cancel(p), { danger: true, disabled: p.run.cancelling })
+      .child(toggle("explorer-button", "Explorer", this.explorerOpen, () => this.toggleExplorer()))
+      .child(toggle("saved", "Saved", this.view === "saved", () => this.showPanel("saved")))
+      .child(toggle("history", "History", this.view === "history", () => this.showPanel("history")))
+      .when(wide, (el) => el.child(toggle("blocking", "Blocking", false, (cx) => this.blocking(cx))))
+      .child(toggle("plan", "Plan", false, (cx) => this.request(cx, { plan: true })))
+      .child(q.run
+        ? button("cancel", q.run.cancelling ? "Cancelling…" : "Cancel", () => this.cancel(q), { danger: true, disabled: q.run.cancelling })
         : button("run", "Run", (cx) => this.request(cx), { primary: true }));
   }
 
-  connectionList(p, chosen) {
+  queryTabs(p, shown) {
     const t = theme();
-    return v_flex().px(12).py(8).gap(2).flex_none().bg(t.raised).border_b(1).border_color(t.border)
-      .children(p.connections.map((c, i) => {
-        const tag = this.riskTag(c);
-        return h_flex().id(`connection-${i}`).h(28).px(8).gap(8).items_center().rounded(6).cursor_pointer().when(c === chosen, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => { this.choose(p, c); cx.notify(); })
-          .child(div().flex_none().font_semibold().text_size(12.5).child(c.name))
-          .child(div().min_w(0).truncate().text_size(12).text_color(t.dim).child(`${c.database || "default database"} on ${c.host} as ${c.username || "this Windows user"}`))
-          .when(Boolean(tag), (el) => el.child(tag));
+    return h_flex().id("query-tabs").h(32).px(8).gap(2).items_center().flex_none().bg(t.chrome).border_b(1).border_color(t.border).overflow_x_scroll()
+      .children(p.queries.map((q) => {
+        const on = q === shown, unsaved = q.file && q.text !== q.saved;
+        return h_flex().id(`query-${q.id}`).h(24).px(9).gap(6).items_center().flex_none().rounded(6).cursor_pointer().text_size(12)
+          .bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted).when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+          .on_click((e, cx) => { if (e.click_count === 2) this.nameQuery(q, { rename: true }); else this.showQuery(p, q); cx.notify(); })
+          .child(`${q.run ? "▶ " : ""}${q.name}${unsaved ? " •" : ""}`)
+          .when(p.queries.length > 1, (el) => el.child(div().id(`close-${q.id}`).px(3).rounded(4).text_color(t.dim).hover((s) => s.bg(t.raised))
+            .on_click((_e, cx) => { cx.stop_propagation(); this.closeQuery(p, q); cx.notify(); }).child("✕")));
       }))
-      .child(h_flex().pt(4).gap(8).items_center()
-        .child(button("reload-connections", "Reload", (cx) => this.connect(cx, p)))
-        .child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(`More connections, the timeout (${p.timeout} s) and the row limit (${p.maxRows}): ${CONFIG_FILE}`)));
+      .child(div().id("add-query").px(8).flex_none().rounded(6).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.addQuery(cx, p); cx.notify(); }).child("+"));
   }
 
-  confirmation(job) {
+  message(text, hint) {
     const t = theme();
-    const { connection, level, reasons, p } = job;
-    const production = connection.risk === "production";
-    const named = !production || this.confirmName.value().trim().toLowerCase() === connection.database.toLowerCase();
-    const shown = reasons.slice(0, 6);
-    return v_flex().px(12).py(10).gap(8).flex_none().bg(t.raised).border_b(1).border_color(level === "direct" || production ? t.blocked : t.working)
-      .child(div().font_semibold().whitespace_normal().child(`${job.selected ? "The selection" : "This"} can change ${connection.database || "the database"} on ${connection.host}`))
-      .child(v_flex().children(shown.map((r, i) => div().id(`reason-${i}`).font_family(mono()).text_size(12).text_color(t.working).truncate().child(r)))
-        .when(reasons.length > shown.length, (el) => el.child(div().text_size(12).text_color(t.dim).child(`and ${reasons.length - shown.length} more`))))
-      .child(div().text_size(12).text_color(t.muted).whitespace_normal().child(level === "direct"
-        ? "It can't run inside a transaction of ours, so nothing here can undo it."
-        : "Run and roll back shows what it would do and undoes it. Identity values stay used, and a procedure that ends the transaction itself can still save changes."))
-      .when(production, (el) => el.child(h_flex().gap(8).items_center()
-        .child(div().flex_none().text_size(12.5).text_color(t.blocked).child(`Production. To save changes, type ${connection.database}:`))
-        .child(div().w(220).child(Input.new(this.confirmName).h(28).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.5)))))
-      .child(h_flex().gap(8)
-        .when(level === "write", (el) => el
-          .child(button("run-rollback", "Run and roll back", (cx) => this.start(cx, job, "rollback"), { primary: true, disabled: Boolean(p.run) }))
-          .child(button("run-commit", "Run and commit", (cx) => this.start(cx, job, "commit"), { danger: true, disabled: Boolean(p.run) || !named })))
-        .when(level === "direct", (el) => el.child(button("run-direct", "Run as it is", (cx) => this.start(cx, job, "direct"), { danger: true, disabled: Boolean(p.run) || !named })))
-        .child(button("dismiss", "Don't run", () => { this.pending = null; })));
-  }
-
-  tab(id, text, on, action, color) {
-    const t = theme();
-    return h_flex().id(id).flex_none().px(9).h(26).items_center().rounded(6).text_size(12).cursor_pointer()
-      .bg(on ? t.selected : t.surface).text_color(color ?? (on ? t.foreground : t.muted)).border_1().border_color(on ? t.input : t.border)
-      .on_click((_e, cx) => { action(); cx.notify(); }).child(text);
-  }
-
-  results(p) {
-    const t = theme();
-    if (p.run) {
-      return h_flex().size_full().items_center().justify_center().gap(8)
-        .child(div().text_color(t.working).frames(SPIN, 90).child(SPIN[0]))
-        .child(div().text_color(t.muted).child(`${p.run.cancelling ? "Cancelling" : "Running"} · ${Math.round((Date.now() - p.run.startedAt) / 1000)} s`));
-    }
-    const o = p.outcome;
-    if (!o) return v_flex().size_full().child(this.message("Ctrl+Enter or F5 runs the selection, or everything.", "Reads run right away. Anything that writes asks first."));
-    const errors = o.messages.filter((m) => m.kind === "error").length + (o.fatal ? 1 : 0);
-    const result = this.shownResult(p);
-    const agentList = this.agentsFor(p);
-    const label = agentList.length === 1 ? `Send to agent · ${agentList[0].app ?? agentList[0].title}` : "Send to agent";
-    const committed = o.ended === "committed";
-    const status = o.cancelled ? "Cancelled" : errors ? "Failed" : result ? countLabel(result) : "Done";
-    return v_flex().size_full().min_h(0).bg(t.surface)
-      .child(h_flex().id("result-bar").px(10).py(7).gap(6).items_center().flex_none().border_b(1).border_color(t.border)
-        .child(h_flex().id("result-tabs").flex_1().min_w(0).gap(4).overflow_x_scroll()
-          .children(o.results.map((r, i) => this.tab(`result-${i}`, o.results.length === 1 ? "Result" : `Result ${i + 1} (${grouped(r.count)})`, p.tab === i, () => { p.tab = i; p.row = null; })))
-          .child(this.tab("messages", errors ? `Messages · ${plural(errors, "error")}` : "Messages", p.tab === "messages", () => { p.tab = "messages"; }, errors ? t.blocked : null)))
-        .child(div().flex_none().text_size(12).text_color(errors ? t.blocked : t.dim).child(`${status} · ${duration(o.ms)}`))
-        .when(o.writes, (el) => el.child(div().flex_none().text_size(12).font_semibold().text_color(o.escaped || committed ? t.working : t.dim).child(o.escaped ? "transaction ended early" : o.ended)))
-        .when(Boolean(result), (el) => el
-          .child(button("copy-tsv", "Copy", (cx) => this.copy(cx, toTsv(result), `${plural(result.rows.length, "row")}, ready for a spreadsheet`)))
-          .child(button("copy-md", "Copy Markdown", (cx) => this.copy(cx, toMarkdown(result, result.rows.length), `${plural(result.rows.length, "row")} as Markdown`))))
-        .child(button("send", label, () => { if (agentList.length === 1) this.send(p, agentList[0]); else this.picking = !this.picking; }, { disabled: !agentList.length })))
-      .when(this.picking, (el) => el.child(this.agentPicker(p, agentList)))
-      .when(Boolean(o.escaped), (el) => el.child(this.note("The batch, or a procedure it called, ended the transaction itself: what it changed may have been saved. Nothing after it ran.", t.working)))
-      .child(result ? this.grid(p, result) : this.messages(p, o));
-  }
-
-  agentPicker(p, agentList) {
-    const t = theme();
-    return v_flex().gap(4).p(8).flex_none().bg(t.background).border_b(1).border_color(t.border)
-      .child(div().text_size(11.5).text_color(t.dim).child("Send to which agent?"))
-      .children(agentList.map((a) => h_flex().id(`agent-${a.address}`).gap(8).px(8).h(28).items_center().rounded(6).cursor_pointer()
-        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.send(p, a); cx.notify(); })
-        .child(div().text_size(12.5).font_semibold().child(a.app ?? a.title))
-        .child(div().text_size(11.5).text_color(t.dim).truncate().child(`${a.space_name} · ${a.tab_name || "tab " + a.tab_index}`))));
-  }
-
-  messages(p, o) {
-    const t = theme();
-    const inEditor = this.shown === p.key;
-    const rows = o.messages.map((m, i) => {
-      if (m.kind === "error") {
-        const link = inEditor && !m.procedure && m.line > 0;
-        return div().id(`message-${i}`).text_color(t.blocked).whitespace_normal().child(errorText(m))
-          .when(link, (el) => el.cursor_pointer().hover((s) => s.opacity(0.8)).on_click(() => this.goToLine(m.line)));
-      }
-      const text = m.kind === "count" ? `(${plural(Number(m.text), "row")} affected)` : m.text;
-      return div().id(`message-${i}`).text_color(m.kind === "count" ? t.dim : t.foreground).whitespace_normal().child(text || " ");
-    });
-    return v_flex().id("message-list").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(5).font_family(mono()).text_size(12.5)
-      .when(Boolean(o.fatal), (el) => el.child(div().text_color(t.blocked).whitespace_normal().child(o.fatal)))
-      .when(Boolean(o.cancelled), (el) => el.child(div().text_color(t.working).child("Cancelled.")))
-      .children(rows)
-      .when(!rows.length && !o.fatal && !o.cancelled, (el) => el.child(div().text_color(t.dim).child("Done, with no messages.")));
-  }
-
-  grid(p, result) {
-    const t = theme();
-    if (!result.columns.length) return this.message("No columns.");
-    const { widths, columns, rows } = result;
-    const total = widths.reduce((a, b) => a + b, GUTTER);
-    const list = `rows-${p.id}-${p.outcome.at}-${p.tab}`;
-    const cell = (i) => div().w(widths[i]).h_full().flex_none().px(8).pt(3).overflow_hidden().border_r(1).border_color(t.border);
-    const header = h_flex().h(HEADER).flex_none().w(total).bg(t.chrome).border_b(1).border_color(t.border)
-      .child(div().w(GUTTER).flex_none())
-      .children(columns.map((c, i) => h_flex().id(`head-${i}`).w(widths[i]).h_full().flex_none().items_center().relative().border_r(1).border_color(t.border)
-        .child(div().flex_1().min_w(0).px(8).truncate().font_semibold().text_size(12).when(!c.name, (el) => el.text_color(t.dim)).child(c.name || "(no name)"))
-        .child(div().id(`resize-${i}`).absolute().right(0).top(0).w(7).h_full().cursor_col_resize().hover((s) => s.bg(t.accent))
-          .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); const width = widths[i]; this.resizing = { x: e.position.x, y: e.position.y, move: (dx) => { widths[i] = Math.max(MIN_COLUMN, Math.round(width + dx)); } }; }))));
-    const draw = (range) => rows.slice(range.start, range.end).map((row, k) => {
-      const index = range.start + k;
-      return h_flex().h(ROW).w(total).flex_none().border_b(1).border_color(t.border)
-        .bg(p.row === index ? t.selected : t.surface)
-        .child(div().w(GUTTER).flex_none().px(8).text_right().text_size(11).text_color(t.dim).child(String(index + 1)))
-        .children(row.map((v, i) => cell(i).child(div().truncate()
-          .when(isNumeric(columns[i]), (el) => el.text_right())
-          .when(v === null, (el) => el.text_color(t.dim))
-          .child(v === null ? "NULL" : oneLine(v.length > SHOWN_CELL ? v.slice(0, SHOWN_CELL) : v) || " "))));
-    });
-    const table = div().relative().flex_1().min_w(0).h_full()
-      .child(div().id(`${list}-x`).size_full().overflow_x_scrollbar()
-        .child(v_flex().w(total).h_full().font_family(mono()).text_size(12)
-          .child(header)
-          .child(div().h(Math.max(ROW, this.gridHeight - HEADER)).flex_none().child(v_virtual_list(list, rows.length, ROW, (i) => String(i), draw)
-            .on_item_click((key, cx) => { p.row = p.row === Number(key) ? null : Number(key); cx.notify(); }).size_full()))))
-      .child(Scrollbar.vertical(list).viewport_from_layout().absolute().inset_0());
-    return h_flex().id("grid").flex_1().min_h(0).items_start()
-      .on_size_change((size, cx) => { this.gridHeight = Math.floor(size.height / (settings().zoom ?? 1)); cx.notify(); })
-      .child(table)
-      .when(p.row !== null && Boolean(rows[p.row]), (el) => el.child(this.rowPanel(p, result, rows[p.row])));
-  }
-
-  // One row, a field per line with its whole value; a click copies it.
-  rowPanel(p, result, row) {
-    const t = theme();
-    return v_flex().w(320).h_full().flex_none().border_l(1).border_color(t.border).bg(t.background)
-      .child(h_flex().h(32).px(10).flex_none().items_center().border_b(1).border_color(t.border)
-        .child(div().flex_1().text_size(12).font_semibold().child(`Row ${p.row + 1}`))
-        .child(div().id("close-row").px(6).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { p.row = null; cx.notify(); }).child("✕")))
-      .child(v_flex().id("row-fields").flex_1().min_h(0).overflow_y_scrollbar().p(6)
-        .children(result.columns.map((c, i) => v_flex().id(`field-${i}`).px(6).py(4).rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => this.copy(cx, row[i] ?? "", c.name || "the value"))
-          .child(h_flex().gap(6).text_size(11).text_color(t.dim).child(div().min_w(0).truncate().child(c.name || "(no name)")).child(div().flex_none().child(c.type)))
-          .child(div().font_family(mono()).text_size(12).whitespace_normal().when(row[i] === null, (el) => el.text_color(t.dim)).child(row[i] === null ? "NULL" : row[i] || " ")))));
-  }
-
-  historyView(p) {
-    const t = theme();
-    const entries = search(p.history, this.search.value());
-    return v_flex().size_full().min_h(0).bg(t.surface)
-      .child(h_flex().px(10).py(7).gap(8).items_center().flex_none().border_b(1).border_color(t.border)
-        .child(div().flex_1().min_w(0).child(Input.new(this.search).h(28).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.5)))
-        .child(button("clear-history", "Clear", () => { p.history = []; store(`sqlserver.history.${p.id}`, []); }, { disabled: !p.history.length })))
-      .child(v_flex().id("history-list").flex_1().min_h(0).overflow_y_scrollbar().py(4)
-        .children(entries.map((e, i) => h_flex().id(`entry-${i}`).h(28).px(12).gap(10).items_center().flex_none().cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => { this.restore(e.sql); cx.notify(); })
-          .child(div().w(86).flex_none().text_size(11.5).text_color(t.dim).child(ago(e.at)))
-          .child(div().flex_1().min_w(0).truncate().font_family(mono()).text_size(12).child(oneLine(e.sql.trim()).slice(0, 300)))
-          .when(e.mode !== "rollback", (el) => el.child(div().flex_none().text_size(11).text_color(t.working).child(e.mode === "commit" ? "commit" : "as is")))
-          .child(div().flex_none().text_size(11.5).text_color(t.dim).child(e.connection))))
-        .when(!entries.length, (el) => el.child(div().p(12).text_color(t.dim).child(p.history.length ? "Nothing matches." : "No queries yet."))));
-  }
-
-  // Puts a query from the history in the editor, after what is there already.
-  restore(sql) {
-    const text = this.editor.value();
-    if (text.trim() === sql.trim()) return this.editor.focus();
-    const before = text.trim() ? `${text.replace(/\s+$/, "")}\n\n` : "";
-    this.editor.set_value(before + sql);
-    this.editor.set_selected_range({ start: before.length, end: before.length + sql.length });
-    this.saveText();
-    this.view = "results";
-    this.editor.focus();
+    return v_flex().size_full().flex_1().items_center().justify_center().gap(6).p(24)
+      .child(div().text_size(13.5).text_color(t.muted).whitespace_normal().child(text))
+      .when(Boolean(hint), (el) => el.child(div().text_size(12).text_color(t.dim).whitespace_normal().child(hint)));
   }
 }
+
+Object.assign(SqlServerView.prototype, editorView, explorerView, resultsView, panelsView);
+export default SqlServerView;
