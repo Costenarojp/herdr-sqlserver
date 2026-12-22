@@ -46,3 +46,9 @@ test("risk", () => {
   assert.equal(risk({ host: "h", database: "x" }, undefined, "production"), "production");
   assert.equal(risk({ host: "sql-prod", database: "x" }, false, "production"), "development");
 });
+
+test("an env file stays inside the project", () => {
+  const at = (envFile) => () => parseConfig(JSON.stringify({ connections: [{ name: "x", envFile }] }));
+  for (const bad of ["../other/.env", "a/../../.env", "..\\x.env", "/etc/x.env", "C:/x/.env", "\\\\server\\x", "", 1]) assert.throws(at(bad), /inside the project/, String(bad));
+  for (const good of [".env.reports", "config/.env", "a..b.env"]) assert.equal(at(good)().connections.length, 1);
+});

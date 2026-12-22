@@ -120,13 +120,13 @@ const READ_PROCEDURES = new Set([
 ]);
 const temporary = (name) => /^[@#]/.test(name);
 
+// Text that turns showplans on or off itself would confuse the plan mode.
+export const mentionsShowplan = (sql) => tokenize(sql).some((t) => /^SHOWPLAN_/.test(t.upper ?? "") || (t.upper === "NOEXEC"));
+
 // { level: "read" | "write" | "direct", reasons: ["UPDATE dbo.Orders", ...] }
 //   read:   runs right away (and is rolled back anyway)
 //   write:  asks first; can be rolled back or committed
 //   direct: asks first; no transaction can hold it back, so it can only run as it is
-//   refused: asks for showplans itself, which would confuse the plan mode; run it elsewhere
-export const mentionsShowplan = (sql) => tokenize(sql).some((t) => /^SHOWPLAN_/.test(t.upper ?? "") || (t.upper === "NOEXEC"));
-
 export function classify(sql) {
   const reasons = [];
   let level = "read";

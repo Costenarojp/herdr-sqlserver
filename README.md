@@ -32,6 +32,10 @@ DB_USERNAME=...
 DB_PASSWORD=...
 ```
 
+**From the gallery:** at herdr.dev/mods, open **sqlserver** and ask Herdr's agent to add it, e.g. *"add the mod https://github.com/Costenarojp/herdr-sqlserver"*.
+
+**From a clone** (run it again after every change: Herdr reloads only files that really live in `mods/`):
+
 ```sh
 npm run install-mod
 ```
@@ -77,7 +81,7 @@ Optional, in `.herdr/sqlserver.json` at the project's root:
 
 What an entry leaves out comes from its `envFile` (default `.env`), from the variables starting with `prefix` (default `DB_`). Without a username it uses the Windows login. `timeout` is in seconds per batch (at most 540), `maxRows` is the rows kept per result (at most 5000).
 
-**Passwords** stay in the `.env`: the file above only names the variable, and a `password` in it is refused. The panel never reads the password; the process that connects does.
+**Passwords** stay in the `.env`: the file above only names the variable, and a `password` in it is refused. The panel never reads the password; the process that connects does. An `envFile` outside the project is refused. Opening the console connects to the chosen connection right away, to read its tables: look at the `.env` and this file first in a project you don't trust.
 
 ## Agents that ask
 

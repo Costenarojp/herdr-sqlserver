@@ -30,6 +30,8 @@ export function parseConfig(text) {
   for (const c of connections) {
     if (!c?.name || typeof c.name !== "string") throw new Error(`${CONFIG_FILE}: every connection needs a "name"`);
     if ("password" in c) throw new Error(`${CONFIG_FILE}: "${c.name}" has a password in it. Put it in a .env variable and name it in "passwordKey"`);
+    // A project from someone else must not reach another project's passwords.
+    if ("envFile" in c && (typeof c.envFile !== "string" || !c.envFile || /^[\\/]|:|(^|[\\/])\.\.([\\/]|$)/.test(c.envFile))) throw new Error(`${CONFIG_FILE}: "envFile" of "${c.name}" must be a file inside the project`);
   }
   const number = (value, fallback, max) => (Number.isFinite(value) && value > 0 ? Math.min(max, Math.floor(value)) : fallback);
   return { timeout: number(raw?.timeout, DEFAULTS.timeout, 540), maxRows: number(raw?.maxRows, DEFAULTS.maxRows, 5000), connections };
