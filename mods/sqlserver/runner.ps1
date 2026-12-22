@@ -9,13 +9,14 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Data
 Add-Type -AssemblyName System.Web
 $inv = [Globalization.CultureInfo]::InvariantCulture
-$MaxCell = 4000        # characters kept per cell
+$MaxCell = 4000        # characters kept per cell (the request may ask for more)
 $MaxChars = 6000000    # characters kept per run (Herdr reads at most 8 MiB)
 $MaxCounted = 100000   # rows counted past the kept ones before giving up (never while committing)
 
 $req = [IO.File]::ReadAllText($RequestPath) | ConvertFrom-Json
 [IO.File]::Delete($RequestPath)
 $cancelPath = "$RequestPath.cancel"
+if ($req.maxCell) { $MaxCell = [int]$req.maxCell }
 
 $state = @{ messages = New-Object Collections.ArrayList; batch = $null; quiet = $false; errors = 0; stored = 0 }
 $results = New-Object Collections.ArrayList
@@ -86,8 +87,90 @@ function Invoke-Own([string]$sql) {
   try { $c.CommandText = $sql; $c.CommandTimeout = 30; return $c.ExecuteScalar() } catch { return $null } finally { $c.Dispose(); $state.quiet = $false }
 }
 
+# ---------- what a run changed ----------
+# Inside the transaction the session still holds an exclusive lock on every row it wrote, in
+# any table: its own statements', a procedure's (encrypted too), a trigger's. %%lockres%% finds
+# those rows again, now (after) and once the transaction is rolled back (before).
+$MaxTables = 30
+$MaxChanged = 200   # rows per table
+
+function Name([string]$s) { '[' + $s.Replace(']', ']]') + ']' }
+
+# Rows of a query of ours: @{ columns; rows (JSON, the first cell is the row's key) } or @{ error }.
+function Read-Set([string]$sql) {
+  $state.quiet = $true
+  $c = $conn.CreateCommand(); $r = $null
+  try {
+    $c.CommandText = $sql; $c.CommandTimeout = 20
+    $r = $c.ExecuteReader()
+    $n = $r.FieldCount
+    if (-not $n) { return @{ error = 'no answer' } }
+    $types = @(for ($i = 0; $i -lt $n; $i++) { $r.GetDataTypeName($i) })
+    $cols = @(for ($i = 0; $i -lt $n; $i++) { '{"name":' + (Quote $r.GetName($i)) + ',"type":' + (Quote $types[$i]) + '}' })
+    $rows = New-Object Collections.ArrayList
+    while ($r.Read()) {
+      $cells = for ($i = 0; $i -lt $n; $i++) { $v = Format-Value $r $i $types[$i]; if ($null -eq $v) { 'null' } else { Quote $v } }
+      [void]$rows.Add('[' + ($cells -join ',') + ']')
+    }
+    return @{ columns = '[' + ($cols -join ',') + ']'; rows = '[' + ($rows -join ',') + ']' }
+  } catch {
+    $x = $_.Exception; while ($x.InnerException) { $x = $x.InnerException }
+    return @{ error = $x.Message }
+  } finally { if ($r) { $r.Dispose() }; $c.Dispose(); $state.quiet = $false }
+}
+
+function Read-Table([string]$sql) {
+  $state.quiet = $true
+  $c = $conn.CreateCommand()
+  try {
+    $c.CommandText = $sql; $c.CommandTimeout = 20
+    $t = New-Object Data.DataTable
+    $r = $c.ExecuteReader(); $t.Load($r)
+    if (-not $t.Columns.Count) { return $null }
+    return ,$t
+  } catch { return $null } finally { $c.Dispose(); $state.quiet = $false }
+}
+
+# The tables this transaction wrote to, with the keys of their rows; or why it can't be told.
+function Get-Touched {
+  $locks = Read-Table "SELECT resource_type AS kind, DB_NAME(resource_database_id) AS db, resource_associated_entity_id AS id, RTRIM(resource_description) AS place, request_mode AS mode
+    FROM sys.dm_tran_locks WHERE request_session_id = @@SPID AND resource_type IN ('KEY', 'RID', 'OBJECT') AND resource_database_id <> 2 AND request_mode IN ('X', 'RangeX-X')
+    UNION ALL SELECT resource_type, DB_NAME(resource_database_id), resource_associated_entity_id, RTRIM(resource_description), request_mode
+    FROM sys.dm_tran_locks WHERE request_session_id = @@SPID AND resource_type IN ('KEY', 'RID') AND resource_database_id = 2 AND DB_ID() = 2 AND request_mode IN ('X', 'RangeX-X')"
+  if ($null -eq $locks) { return @{ error = 'This login can''t see its own locks (it needs VIEW SERVER STATE), so the changed rows can''t be told.' } }
+  $tables = [ordered]@{}
+  foreach ($group in ($locks.Rows | Group-Object db)) {
+    $db = Name $group.Name
+    $ids = @($group.Group | Where-Object { $_.kind -ne 'OBJECT' } | ForEach-Object { [string]$_.id } | Sort-Object -Unique)
+    $whole = @($group.Group | Where-Object { $_.kind -eq 'OBJECT' } | ForEach-Object { [string]$_.id } | Sort-Object -Unique)
+    $where = @()
+    if ($ids.Count) { $where += "p.hobt_id IN ($($ids -join ','))" }
+    if ($whole.Count) { $where += "p.object_id IN ($($whole -join ','))" }
+    if (-not $where.Count) { continue }
+    $map = Read-Table "SELECT p.hobt_id, p.object_id, p.index_id, s.name AS sch, o.name AS tab FROM $db.sys.partitions p JOIN $db.sys.objects o ON o.object_id = p.object_id
+      JOIN $db.sys.schemas s ON s.schema_id = o.schema_id WHERE p.index_id IN (0, 1) AND o.type = 'U' AND o.is_ms_shipped = 0 AND ($($where -join ' OR '))"
+    if ($null -eq $map) { continue }
+    foreach ($m in $map.Rows) {
+      $name = "$db.$(Name $m.sch).$(Name $m.tab)"
+      if (-not $tables.Contains($name)) {
+        $tables[$name] = @{ name = $name; label = "$($m.sch).$($m.tab)"; db = $group.Name; index = $m.index_id; places = New-Object Collections.ArrayList; whole = ($whole -contains [string]$m.object_id) }
+      }
+      foreach ($l in $group.Group) { if ($l.kind -ne 'OBJECT' -and $l.id -eq $m.hobt_id) { [void]$tables[$name].places.Add($l.place) } }
+    }
+  }
+  return @{ tables = $tables }
+}
+
+function Read-Changed($table) {
+  $places = @($table.places | Select-Object -Unique -First $MaxChanged | ForEach-Object { "'" + $_.Replace("'", "''") + "'" })
+  return Read-Set "SELECT %%lockres%% AS place, t.* FROM $($table.name) t WITH (INDEX($($table.index)), READPAST) WHERE %%lockres%% IN ($($places -join ','))"
+}
+
 $conn = $null
 $watcher = $null
+$touched = $null
+$changes = New-Object Collections.ArrayList
+$changesError = $null
 try {
   $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
   $source = [string]$req.host
@@ -111,7 +194,13 @@ try {
   $conn.add_InfoMessage({ param($from, $e) if (-not $state.quiet) { Add-SqlErrors $e.Errors } })
   $conn.Open()
 
-  $wrapped = $req.mode -ne 'direct'
+  $wrapped = $req.mode -ne 'direct' -and $req.mode -ne 'plan'
+  # From here on the server only answers with plans: nothing in the batches runs.
+  if ($req.mode -eq 'plan') {
+    [void](Invoke-Own 'SET SHOWPLAN_XML ON')
+    $probe = Read-Set 'SELECT 1 AS probe'
+    if ($probe.error -or $probe.columns -notmatch 'Showplan') { throw 'This login can''t see execution plans here (it needs SHOWPLAN on the database)' }
+  }
   $transaction = $null
   if ($wrapped) {
     [void](Invoke-Own 'BEGIN TRANSACTION')
@@ -206,6 +295,12 @@ try {
   }
   $cancelled = [bool]$shared.cancelled
 
+  if ($req.compare -and $req.mode -eq 'rollback' -and $conn.State -eq 'Open' -and -not $escaped -and -not $cancelled -and -not $state.errors) {
+    $touched = Get-Touched
+    if ($touched.error) { $changesError = $touched.error; $touched = $null }
+    else { foreach ($t in @($touched.tables.Values | Select-Object -First $MaxTables)) { if ($t.places.Count) { $t.after = Read-Changed $t } } }
+  }
+
   if ($conn.State -ne 'Open') { $ended = 'connection lost, the server rolls back what was open' }
   elseif ($wrapped) {
     if ($req.mode -eq 'commit' -and -not $state.errors -and -not $cancelled -and -not $escaped) {
@@ -214,8 +309,21 @@ try {
     } else {
       [void](Invoke-Own 'IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION')
       $ended = 'rolled back'
+      if ($touched) {
+        foreach ($t in @($touched.tables.Values | Select-Object -First $MaxTables)) {
+          $json = '{"table":' + (Quote $t.label) + ',"database":' + (Quote $t.db) + ',"locked":' + @($t.places | Select-Object -Unique).Count + ',"whole":' + $t.whole.ToString().ToLower()
+          if ($t.places.Count) {
+            $before = Read-Changed $t
+            if ($t.after.error -or $before.error) { $json += ',"error":' + (Quote "$($t.after.error)$($before.error)") }
+            else { $json += ',"columns":' + $t.after.columns + ',"before":' + $before.rows + ',"after":' + $t.after.rows }
+          }
+          [void]$changes.Add($json + '}')
+        }
+        if ($touched.tables.Count -gt $MaxTables) { $changesError = "Only the first $MaxTables of $($touched.tables.Count) tables are shown." }
+      }
     }
-  } else {
+  } elseif ($req.mode -eq 'plan') { $ended = 'not run, only planned' }
+  else {
     $ended = 'ran without a transaction of ours'
     if ((Invoke-Own 'SELECT @@TRANCOUNT') -gt 0) { [void](Invoke-Own 'ROLLBACK TRANSACTION'); $ended = 'left a transaction open, which was rolled back' }
   }
@@ -234,8 +342,14 @@ try {
 $list = foreach ($m in $state.messages) {
   '{"kind":' + (Quote $m.kind) + ',"number":' + [int]$m.number + ',"class":' + [int]$m.class + ',"line":' + [int]$m.line + ',"procedure":' + (Quote $m.procedure) + ',"text":' + (Quote $m.text) + '}'
 }
+$changesJson = 'null'
+if ($req.compare) {
+  $why = 'null'
+  if ($changesError) { $why = Quote $changesError }
+  $changesJson = '{"error":' + $why + ',"tables":[' + ($changes -join ',') + ']}'
+}
 $error1 = 'null'
 if ($fatal) { $error1 = Quote $fatal }
 [Console]::Out.Write('{"fatal":' + $error1 + ',"cancelled":' + $cancelled.ToString().ToLower() + ',"escaped":' + $escaped.ToString().ToLower() +
-  ',"ended":' + (Quote $ended) + ',"ms":' + $watch.ElapsedMilliseconds + ',"messages":[' + ($list -join ',') + '],"results":[' + ($results -join ',') + ']}')
+  ',"ended":' + (Quote $ended) + ',"changes":' + $changesJson + ',"ms":' + $watch.ElapsedMilliseconds + ',"messages":[' + ($list -join ',') + '],"results":[' + ($results -join ',') + ']}')
 [Console]::Out.Flush()

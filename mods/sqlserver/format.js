@@ -40,6 +40,25 @@ export function toTsv(result) {
   return [result.columns.map((c) => cell(c.name)), ...result.rows.map((r) => r.map(cell))].map((r) => r.join("\t")).join("\r\n");
 }
 
+// A separator of ";" is what Excel expects where the comma is the decimal sign.
+export function toCsv(result, separator = ",") {
+  const cell = (v) => (v === null ? "" : /["\r\n]/.test(v) || v.includes(separator) ? `"${v.replace(/"/g, '""')}"` : v);
+  return [result.columns.map((c) => cell(c.name)), ...result.rows.map((r) => r.map(cell))].map((r) => r.join(separator)).join("\r\n");
+}
+
+// A list of objects. Numbers stay numbers unless a double would change them.
+export function toJson(result) {
+  const names = [];
+  for (const [i, c] of result.columns.entries()) {
+    const name = c.name || `column${i + 1}`;
+    let n = 2, free = name;
+    while (names.includes(free)) free = `${name}_${n++}`;
+    names.push(free);
+  }
+  const value = (v, c) => (v !== null && isNumeric(c) && Number.isFinite(Number(v)) && v.replace(/[-.]/g, "").length <= 15 ? Number(v) : v);
+  return JSON.stringify(result.rows.map((r) => Object.fromEntries(r.map((v, i) => [names[i], value(v, result.columns[i])]))), null, 2);
+}
+
 // "Msg 208, level 16, line 3 (dbo.Proc): Invalid object name 'x'."
 export function errorText(m) {
   const where = m.procedure ? `line ${m.line} of ${m.procedure}` : `line ${m.line}`;
@@ -47,7 +66,7 @@ export function errorText(m) {
 }
 
 // What the agent gets: the query, where it ran, and its result or error.
-export function agentPrompt({ sql, connection, outcome, result }) {
+export function agentPrompt({ sql, connection, outcome, result, limit = AGENT_ROWS }) {
   const fence = sql.includes("```") ? "````" : "```";
   const parts = [`SQL Server query on ${connection.database} (${connection.host}):`, `${fence}sql\n${sql.trim()}\n${fence}`];
   if (outcome) {
@@ -55,7 +74,7 @@ export function agentPrompt({ sql, connection, outcome, result }) {
     const prints = outcome.messages.filter((m) => m.kind === "info");
     if (errors.length) parts.push(`It failed:\n${errors.map((m) => `- ${errorText(m)}`).join("\n")}`);
     if (prints.length) parts.push(`Messages:\n${prints.slice(0, 20).map((m) => `- ${oneLine(m.text)}`).join("\n")}`);
-    if (result) parts.push(`Result (${countLabel(result)}):\n\n${toMarkdown(result)}`);
+    if (result) parts.push(`Result (${countLabel(result)}):\n\n${toMarkdown(result, limit)}`);
     else if (!errors.length) parts.push("It returned no rows.");
     if (outcome.writes) parts.push(`Transaction: ${outcome.ended}.`);
   }

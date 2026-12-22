@@ -9,6 +9,9 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseEnv, resolveConnection } from "../mods/sqlserver/config.js";
 import { splitBatches } from "../mods/sqlserver/sql.js";
+import { CATALOG_SQL, buildCatalog } from "../mods/sqlserver/catalog.js";
+import { changeResults } from "../mods/sqlserver/diff.js";
+import { planResults } from "../mods/sqlserver/plan.js";
 
 const envPath = process.env.SQLSERVER_TEST_ENV;
 const live = { skip: envPath ? false : "set SQLSERVER_TEST_ENV" };
@@ -91,6 +94,36 @@ test("cancel and timeout", live, async () => {
 test("a missing password variable is a readable error, without connecting", live, async () => {
   const r = await run("SELECT 1", { passwordKey: "NO_SUCH_KEY" });
   assert.match(r.fatal, /NO_SUCH_KEY is not in/);
+});
+
+test("the catalog reads", live, async () => {
+  const r = await run(CATALOG_SQL, { maxRows: 200000 });
+  assert.deepEqual(errors(r), []);
+  assert.equal(r.results.length, 5);
+  assert.ok(Array.isArray(buildCatalog(r.results).objects));
+});
+
+test("a plan runs nothing", live, async () => {
+  const r = await run(`CREATE TABLE ${table}_plan (id int)\nGO\nSELECT name FROM sys.all_objects WHERE object_id = 5`, { mode: "plan", maxCell: 2000000 });
+  assert.equal(r.fatal, null);
+  assert.ok(planResults(r.results.at(-1).rows[0][0])[0].rows.length > 0);
+  assert.equal((await run(`SELECT OBJECT_ID('${table}_plan')`)).results[0].rows[0][0], null);
+});
+
+test("what a run changes, before and after", live, async (t) => {
+  const name = `${table}_cmp`;
+  try {
+    await run(`CREATE TABLE ${name} (id int PRIMARY KEY, note varchar(20))\nINSERT ${name} VALUES (1, 'a'), (2, 'b'), (3, 'c')`, { mode: "commit" });
+    const r = await run(`UPDATE ${name} SET note = 'z' WHERE id = 1\nDELETE ${name} WHERE id = 2\nINSERT ${name} VALUES (4, 'd')\nUPDATE ${name} SET note = note WHERE id = 3`, { compare: true });
+    assert.equal(r.ended, "rolled back");
+    if (r.changes.error) return t.skip(r.changes.error);
+    const { results } = changeResults(r.changes);
+    assert.equal(results.length, 1, JSON.stringify(r.changes));
+    assert.deepEqual(results[0].rows.sort((a, b) => a[0] - b[0]), [["1", "a → z"], ["2", "b"], ["4", "d"]]);
+    assert.equal((await run(`SELECT COUNT(*) FROM ${name}`)).results[0].rows[0][0], "3");
+  } finally {
+    await run(`DROP TABLE IF EXISTS ${name}`, { mode: "commit" });
+  }
 });
 
 });
