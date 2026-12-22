@@ -1,0 +1,8 @@
+node_modules/
+.env
+# personal notes, not part of the mod
+TODO.md
+# written by Herdr on every start
+mods/sqlserver/gpui-kit.d.ts
+mods/sqlserver/herdr.d.ts
+mods/sqlserver/jsconfig.json

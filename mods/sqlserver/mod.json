@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "SQL Server",
+  "focusable": true,
+  "overlay": { "kind": "dialog", "width": 0.9, "height": 0.85 },
+  "palette": [
+    { "title": "SQL Server: open in a tab", "command": "tab.new", "args": { "mod": "sqlserver", "name": "SQL" }, "group": "SQL Server", "words": "sql server database query console" },
+    { "title": "SQL Server: peek", "command": "mod.open", "args": { "name": "sqlserver" }, "group": "SQL Server", "words": "sql server database query console" },
+    { "title": "SQL Server: run the selection or everything", "command": "sqlserver.run", "group": "SQL Server", "words": "sql execute query" },
+    { "title": "SQL Server: cancel the query", "command": "sqlserver.cancel", "group": "SQL Server", "words": "sql stop query" },
+    { "title": "SQL Server: history", "command": "sqlserver.history", "group": "SQL Server", "words": "sql previous queries" }
+  ]
+}

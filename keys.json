@@ -1,0 +1,6 @@
+{
+  "global": {
+    "ctrl-alt-d": { "command": "tab.new", "args": { "mod": "sqlserver", "name": "SQL" } },
+    "ctrl-alt-shift-d": "mod.open:sqlserver"
+  }
+}
