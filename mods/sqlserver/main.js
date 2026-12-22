@@ -308,6 +308,7 @@ class SqlServerView extends View {
     // A text that was never saved stays in the history.
     if (q.text.trim() && q.text !== q.saved) this.addHistory(p, { sql: q.text, connection: this.connection(p)?.name ?? "", at: Date.now(), mode: "draft" });
     if (this.pending?.q === q) this.dontRun();
+    if (q.request) this.answerRequest(q, "refused", "The person closed it without running it.");
     if (this.asking?.q === q) this.asking = null;
     const at = p.queries.indexOf(q);
     p.queries = p.queries.filter((x) => x !== q);
@@ -437,6 +438,10 @@ class SqlServerView extends View {
       plans.forEach((r, i) => { for (const n of r.notes) say(`Plan ${i + 1}: ${n}`); });
       if (!plans.length && !outcome.fatal && !outcome.messages.length) say("Nothing in it has a plan.");
     }
+    if (job.title && outcome.results[0]) {
+      if (outcome.results[0].rows.length) outcome.results[0].title = job.title;
+      else { outcome.results = []; say(job.none); }
+    }
     let first = 0;
     if (outcome.changes) {
       const { results, notes } = changeResults(outcome.changes);
@@ -453,7 +458,7 @@ class SqlServerView extends View {
     q.row = null;
     q.tab = null;
     this.showTab(q, outcome.results.length && !failed && !quiet ? first : "messages");
-    if (q.request) this.answerRequest(q, failed ? "failed" : "done", this.promptFor(q, outcome.results[first] ?? null, q.request.rows ?? AGENT_ROWS));
+    if (q.request) this.answerRequest(q, failed ? "failed" : "done", this.promptFor(q, outcome.results.slice(0, 10), Math.min(PICKED_FOR_AGENT, Number(q.request.rows) || AGENT_ROWS)));
     const changedShape = ["commit", "direct"].includes(mode) && job.reasons?.some((r) => /^(CREATE|ALTER|DROP|SELECT INTO)/.test(r));
     if (changedShape) this.loadCatalog(cx, p, { again: true });
   }
@@ -489,7 +494,7 @@ class SqlServerView extends View {
 
   blocking(cx) {
     const p = this.current(), q = this.query(p);
-    if (q && !q.run && this.connection(p)) this.consider(cx, { p, q, sql: BLOCKING_SQL, line: 1, what: "This", hidden: true });
+    if (q && !q.run && this.connection(p)) this.consider(cx, { p, q, sql: BLOCKING_SQL, line: 1, what: "This", hidden: true, title: "Blocked now", none: "Nobody is waiting for anybody right now." });
   }
 
   cancel(q) {

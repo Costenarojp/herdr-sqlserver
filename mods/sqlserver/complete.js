@@ -9,6 +9,7 @@ AS|DISTINCT|TOP|GROUP BY|ORDER BY|HAVING|ASC|DESC|UNION ALL|UNION|EXCEPT|INTERSE
 WITH (NOLOCK)|INSERT INTO|VALUES|UPDATE|SET|DELETE FROM|OUTPUT|INSERTED|DELETED|MERGE|USING|MATCHED|INTO|DECLARE|EXEC|BEGIN|IF|WHILE|RETURN|PRINT|RAISERROR|THROW|BEGIN TRY|
 END TRY|BEGIN CATCH|END CATCH|BEGIN TRANSACTION|COMMIT|ROLLBACK|CREATE TABLE|CREATE OR ALTER|ALTER TABLE|DROP TABLE IF EXISTS|TRUNCATE TABLE|GO|SET NOCOUNT ON|FOR JSON PATH|FOR XML PATH|OPTION`
   .replace("SELECT FROM WHERE JOIN", "SELECT|FROM|WHERE|JOIN").split("|").map((k) => k.trim());
+const COMMON = new Set(["SELECT", "FROM", "WHERE", "INNER JOIN", "LEFT JOIN", "ORDER BY", "GROUP BY", "AND", "OR", "ON", "AS", "IN", "IS NULL", "NOT"]);
 const STARTERS = ["SELECT", "INSERT INTO", "UPDATE", "DELETE FROM", "EXEC", "DECLARE", "WITH", "MERGE", "IF", "BEGIN", "CREATE TABLE", "CREATE OR ALTER", "ALTER TABLE", "DROP TABLE IF EXISTS", "TRUNCATE TABLE", "SET", "PRINT", "WHILE", "GO"];
 const SIGNATURES = {
   ISNULL: "value, replacement", COALESCE: "a, b, ...", NULLIF: "a, b", CAST: "value AS type", CONVERT: "type, value, style", TRY_CAST: "value AS type", TRY_CONVERT: "type, value", FORMAT: "value, format",
@@ -229,7 +230,7 @@ export function complete(text, offset, catalog, { manual = false, limit = 60 } =
     const score = matchScore(match, typed);
     if (score) items.push({ label, insert, detail, kind, score: score + boost });
   };
-  const keywords = (list, boost = 0) => { for (const k of list) add(word(k), word(k), "", "keyword", boost); };
+  const keywords = (list, boost = 0) => { for (const k of list) add(word(k), word(k), "", "keyword", boost + (COMMON.has(k) ? 4 : 0)); };
   const columnsOf = (ref, prefix, boost) => {
     for (const c of ref.columns) add(c.name, prefix + quoteName(c.name), [c.pk ? "PK" : "", c.type, prefix ? prefix.slice(0, -1) : ""].filter(Boolean).join(" · "), "column", boost + (c.pk ? 1 : 0));
   };
@@ -320,6 +321,21 @@ export function complete(text, offset, catalog, { manual = false, limit = 60 } =
   if (clause === "DECLARE") return manual || typed ? finish() : null;
   if (["GROUP", "ORDER"].includes(previous.upper) || (previous.upper === "PARTITION")) { keywords(["BY"], 20); return finish(); }
 
+  // After AS comes a name of the person's own, or a type inside CAST.
+  if (previous.upper === "AS") {
+    const open = before.findLastIndex((t, i) => t.text === "(" && depth[i] === now - 1);
+    if (/^(TRY_)?CAST$/.test(before[open - 1]?.upper ?? "")) { for (const t of TYPES) add(t, t, "", "type", 5); return finish(); }
+    return manual ? finish() : null;
+  }
+  // After a whole name or value, a new word is an alias being named or an operator: no columns,
+  // and Enter stays a line break ("soft").
+  const topCount = before.at(-2)?.upper === "TOP" || (previous.text === ")" && before.findLast((t, i) => depth[i] < depth[before.length - 1] || (depth[i] === now && t.text !== "(" && t.text !== ")"))?.upper === "TOP");
+  if (!topCount && (previous.text === ")" || ["number", "string"].includes(previous.type) || (isName(previous) && !KEYWORDS.some((k) => k.split(" ").includes(previous.upper))))) {
+    keywords(KEYWORDS, 3);
+    const list = finish();
+    return list && { ...list, soft: true };
+  }
+
   if (clause === "ON" && !sinceClause.length) {
     const earlier = refs.filter((r) => r.start < from);
     const joined = earlier.at(-1);
@@ -337,7 +353,7 @@ export function complete(text, offset, catalog, { manual = false, limit = 60 } =
     return finish();
   }
 
-  if (clause !== "TOP" && !(clause === "AS" && !sinceClause.length)) {
+  if ((clause !== "TOP" || topCount) && !(clause === "AS" && !sinceClause.length)) {
     // Columns of the tables around: this depth first. With more than one table, through its alias.
     const near = refs.filter((r) => r.depth <= now);
     const many = near.length > 1;

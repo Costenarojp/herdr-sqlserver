@@ -66,7 +66,9 @@ export function errorText(m) {
 }
 
 // What the agent gets: the query, where it ran, and its result or error.
+// `result`: one, or a list of them.
 export function agentPrompt({ sql, connection, outcome, result, limit = AGENT_ROWS }) {
+  const results = [result ?? []].flat();
   const fence = sql.includes("```") ? "````" : "```";
   const parts = [`SQL Server query on ${connection.database} (${connection.host}):`, `${fence}sql\n${sql.trim()}\n${fence}`];
   if (outcome) {
@@ -74,8 +76,8 @@ export function agentPrompt({ sql, connection, outcome, result, limit = AGENT_RO
     const prints = outcome.messages.filter((m) => m.kind === "info");
     if (errors.length) parts.push(`It failed:\n${errors.map((m) => `- ${errorText(m)}`).join("\n")}`);
     if (prints.length) parts.push(`Messages:\n${prints.slice(0, 20).map((m) => `- ${oneLine(m.text)}`).join("\n")}`);
-    if (result) parts.push(`Result (${countLabel(result)}):\n\n${toMarkdown(result, limit)}`);
-    else if (!errors.length) parts.push("It returned no rows.");
+    results.forEach((r, i) => parts.push(`${r.title ?? (results.length > 1 ? `Result ${i + 1}` : "Result")} (${countLabel(r)}):\n\n${toMarkdown(r, limit)}`));
+    if (!results.length && !errors.length) parts.push("It returned no rows.");
     if (outcome.writes) parts.push(`Transaction: ${outcome.ended}.`);
   }
   return parts.join("\n\n");

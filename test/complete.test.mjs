@@ -91,3 +91,13 @@ test("result columns that are foreign keys", () => {
   assert.deepEqual(links.map((l) => l?.fk.to.name ?? null), [null, "Customer", null]);
   assert.deepEqual(links[1].columns, [1]);
 });
+
+test("a name being given is left alone", () => {
+  const all = (text) => { const at = text.indexOf("|"); return complete(text.replace("|", ""), at, catalog); };
+  const alias = all("SELECT * FROM Customer c|");
+  assert.ok(alias.soft && alias.items.every((i) => i.kind === "keyword"));
+  assert.equal(all("SELECT Name AS cus| FROM Customer"), null);
+  assert.equal(all("SELECT Name FROM Customer whe|").items[0].label, "where");
+  for (const q of ["SELECT TOP 10 na| FROM Customer", "SELECT TOP (10) na| FROM Customer", "SELECT DISTINCT na| FROM Customer"]) assert.equal(all(q).items[0].label, "Name", q);
+  assert.equal(all("SELECT CAST(Name AS varc|").items[0].kind, "type");
+});

@@ -56,7 +56,6 @@ export default {
         const path = `${dir}/${name.replace(/[^\p{L}\p{N}_-]+/gu, "-").slice(0, 60)}-${stamp}.csv`;
         await fs.writeFile(path, `\uFEFF${toCsv(result, separator)}`);
         notify({ title: "SQL Server", body: `${plural(result.rows.length, "row")} in ${path}`, level: "success", timeout: 6000 });
-        if (window()?.platform === "windows") hc(["exec", "explorer.exe", `/select,${path.replace(/\//g, "\\")}`]);
       } catch (e) { notify({ title: "SQL Server", body: `Could not export: ${e.message ?? e}`, level: "error" }); }
     });
   },

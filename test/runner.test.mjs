@@ -92,7 +92,7 @@ test("cancel and timeout", live, async () => {
 });
 
 test("a missing password variable is a readable error, without connecting", live, async () => {
-  const r = await run("SELECT 1", { passwordKey: "NO_SUCH_KEY" });
+  const r = await run("SELECT 1", { username: "someone", passwordKey: "NO_SUCH_KEY" });
   assert.match(r.fatal, /NO_SUCH_KEY is not in/);
 });
 
@@ -123,6 +123,29 @@ test("what a run changes, before and after", live, async (t) => {
     assert.equal((await run(`SELECT COUNT(*) FROM ${name}`)).results[0].rows[0][0], "3");
   } finally {
     await run(`DROP TABLE IF EXISTS ${name}`, { mode: "commit" });
+  }
+});
+
+test("changes made by an encrypted procedure and by a trigger", live, async (t) => {
+  const name = `${table}_enc`, bare = `dbo.${name.split(".").pop()}`; // these take no database in their name
+  try {
+    const made = await run(`USE tempdb
+GO
+CREATE TABLE ${name} (id int PRIMARY KEY, note varchar(20))
+CREATE TABLE ${name}_log (what varchar(40))
+INSERT ${name} VALUES (1, 'a')
+GO
+CREATE TRIGGER ${bare}_t ON ${name} AFTER UPDATE AS INSERT ${name}_log SELECT 'was ' + note FROM deleted
+GO
+CREATE PROCEDURE ${bare}_p WITH ENCRYPTION AS UPDATE ${name} SET note = 'b'`, { mode: "commit" });
+    assert.deepEqual(errors(made), []);
+    const r = await run(`EXEC ${name}_p`, { compare: true });
+    if (r.changes.error) return t.skip(r.changes.error);
+    const { results } = changeResults(r.changes);
+    assert.deepEqual(results.map((x) => x.rows).sort((a, b) => b[0].length - a[0].length), [[["1", "a → b"]], [["was a"]]], JSON.stringify(r.changes));
+  } finally {
+    await run(`USE tempdb
+DROP PROCEDURE IF EXISTS ${bare}_p; DROP TABLE IF EXISTS ${name}, ${name}_log`, { mode: "commit" });
   }
 });
 

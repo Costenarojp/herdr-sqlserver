@@ -1,6 +1,6 @@
 {
   "name": "herdr-sqlserver",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "SQL Server console for Herdr: query a project's database, read-only by default, and send the result to an agent",
   "type": "module",
   "private": true,
@@ -8,8 +8,12 @@
   "engines": {
     "node": ">=20"
   },
+  "bin": {
+    "sqlserver": "bin/sqlserver.js"
+  },
   "scripts": {
     "test": "node --test \"test/*.test.mjs\"",
-    "install-mod": "node scripts/install-mod.mjs"
+    "install-mod": "node scripts/install-mod.mjs",
+    "install-cli": "node scripts/install-cli.mjs"
   }
 }

@@ -80,7 +80,7 @@ export default {
       const at = Math.max(0, Math.min(q.editor.value().length, name === "left" ? start - 1 : end + 1));
       q.editor.set_selected_range({ start: at, end: at });
     } else if (!this.suggestStands()) { this.suggest = null; q.editor.replace(name === "tab" ? "    " : "\n"); }
-    else if (name === "enter" && !s.typed && !s.moved) { this.suggest = null; q.editor.replace(`\n${/^[ \t]*/.exec(q.editor.value().slice(0, s.at).split("\n").pop())[0]}`); } // nothing typed: a plain Enter
+    else if (name === "enter" && !s.moved && (!s.typed || s.soft || s.items[s.index].label.toLowerCase() === s.typed.toLowerCase())) { this.suggest = null; q.editor.replace(`\n${/^[ \t]*/.exec(q.editor.value().slice(0, s.at).split("\n").pop())[0]}`); } // a plain Enter
     else this.accept();
   },
 

@@ -93,15 +93,22 @@ function Invoke-Own([string]$sql) {
 # those rows again, now (after) and once the transaction is rolled back (before).
 $MaxTables = 30
 $MaxChanged = 200   # rows per table
+$MaxLook = 15       # seconds to look for the rows, twice: the first time others wait for our locks
+$lookUntil = $null
 
 function Name([string]$s) { '[' + $s.Replace(']', ']]') + ']' }
 
 # Rows of a query of ours: @{ columns; rows (JSON, the first cell is the row's key) } or @{ error }.
 function Read-Set([string]$sql) {
+  $left = 20
+  if ($lookUntil) {
+    $left = [int][Math]::Ceiling(($lookUntil - [DateTime]::UtcNow).TotalSeconds)
+    if ($left -le 0) { return @{ error = 'left out, finding the rows was taking too long' } }
+  }
   $state.quiet = $true
   $c = $conn.CreateCommand(); $r = $null
   try {
-    $c.CommandText = $sql; $c.CommandTimeout = 20
+    $c.CommandText = $sql; $c.CommandTimeout = $left
     $r = $c.ExecuteReader()
     $n = $r.FieldCount
     if (-not $n) { return @{ error = 'no answer' } }
@@ -297,6 +304,7 @@ try {
 
   if ($req.compare -and $req.mode -eq 'rollback' -and $conn.State -eq 'Open' -and -not $escaped -and -not $cancelled -and -not $state.errors) {
     $touched = Get-Touched
+    $lookUntil = [DateTime]::UtcNow.AddSeconds($MaxLook)
     if ($touched.error) { $changesError = $touched.error; $touched = $null }
     else { foreach ($t in @($touched.tables.Values | Select-Object -First $MaxTables)) { if ($t.places.Count) { $t.after = Read-Changed $t } } }
   }
@@ -310,11 +318,12 @@ try {
       [void](Invoke-Own 'IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION')
       $ended = 'rolled back'
       if ($touched) {
+        $lookUntil = [DateTime]::UtcNow.AddSeconds($MaxLook)
         foreach ($t in @($touched.tables.Values | Select-Object -First $MaxTables)) {
           $json = '{"table":' + (Quote $t.label) + ',"database":' + (Quote $t.db) + ',"locked":' + @($t.places | Select-Object -Unique).Count + ',"whole":' + $t.whole.ToString().ToLower()
           if ($t.places.Count) {
             $before = Read-Changed $t
-            if ($t.after.error -or $before.error) { $json += ',"error":' + (Quote "$($t.after.error)$($before.error)") }
+            if ($t.after.error -or $before.error) { $json += ',"error":' + (Quote (@($t.after.error, $before.error) | Where-Object { $_ } | Select-Object -First 1)) }
             else { $json += ',"columns":' + $t.after.columns + ',"before":' + $before.rows + ',"after":' + $t.after.rows }
           }
           [void]$changes.Add($json + '}')
