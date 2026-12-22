@@ -89,3 +89,7 @@ export function columnWidth(result, index, charWidth) {
   for (const row of result.rows.slice(0, 100)) longest = Math.max(longest, row[index] === null ? 4 : Math.min(60, row[index].length));
   return Math.round(Math.min(360, Math.max(56, longest * charWidth + 20)));
 }
+
+// A text as a PowerShell literal. PowerShell takes curly single quotes for plain ones too, so a
+// folder's name with one could end the text and go on as a command.
+export const psQuote = (text) => `'${text.replace(/['\u2018-\u201b]/g, "$&$&")}'`;

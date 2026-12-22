@@ -4,12 +4,11 @@ import { v_flex, h_flex, InputState } from "gpui-base";
 import { theme, notify, readTextFile, writeTextFile, exec, window } from "herdr";
 import { classify } from "./sql.js";
 import { CONFIG_FILE } from "./config.js";
-import { oneLine } from "./format.js";
+import { oneLine, psQuote } from "./format.js";
 import { search } from "./history.js";
 import { button, field, mono, ago, store } from "./ui.js";
 
 const SAVED = ".herdr/sql";
-const psQuote = (text) => `'${text.replace(/'/g, "''")}'`;
 
 // fs/promises only reaches the app's own folders, so the project's go through a process.
 async function savedNames(dir) {

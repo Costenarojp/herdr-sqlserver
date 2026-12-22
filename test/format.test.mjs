@@ -45,3 +45,11 @@ test("history keeps the newest first, once each", () => {
   for (let i = 0; i < 300; i++) list = remember(list, { sql: `q${i}`, connection: "a", at: i });
   assert.equal(list.length, MAX_ENTRIES);
 });
+
+test("a PowerShell text can't end early", { skip: process.platform !== "win32" }, async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { psQuote } = await import("../mods/sqlserver/format.js");
+  const names = ["'", "\u2018", "\u2019", "\u201a", "\u201b"].map((q) => `a${q}; Write-Output HACKED; ${q}b$(1)`);
+  const script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " + names.map((n) => `[Console]::WriteLine(${psQuote(n)})`).join("; ");
+  assert.deepEqual(execFileSync("powershell", ["-NoProfile", "-Command", script], { encoding: "utf8" }).trim().split(/\r?\n/), names);
+});
