@@ -10,7 +10,7 @@ import { parseArgs } from "../bin/sqlserver.js";
 const bin = fileURLToPath(new URL("../bin/sqlserver.js", import.meta.url));
 
 function start(home, args, input = "") {
-  const child = spawn(process.execPath, [bin, ...args], { env: { ...process.env, HERDR_APP_HOME: home } });
+  const child = spawn(process.execPath, [bin, ...args], { env: { ...process.env, HERDR_APP_HOME: home, SQLSERVER_NOTIFY: "off" } });
   let out = "", err = "";
   child.stdout.on("data", (d) => { out += d; });
   child.stderr.on("data", (d) => { err += d; });

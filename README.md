@@ -95,7 +95,17 @@ puts a `sqlserver` command in `~/.local/bin` and a skill for Claude Code in `~/.
 sqlserver ask --why "Find orders without lines, to confirm the bug" < query.sql
 ```
 
-The console of that project shows the query, who asks and why. You run it, open it in a tab to change it first, or refuse it; the agent gets the rows, the error or the refusal. A write goes through the same questions as yours. The command never connects to the database and never sees the password. The console has to be open on the project, and a request expires after an hour.
+The console of that project shows the query, who asks and why. You run it, open it in a tab to change it first, or refuse it; the agent gets the rows, the error or the refusal. A write goes through the same questions as yours. The console has to be open on the project (a Windows notification says so when it isn't), and a request expires after an hour.
+
+**Reads without asking.** Approving every `SELECT` gets old. Run this once, yourself:
+
+```sh
+sqlserver allow reads      # sqlserver allow nothing goes back
+```
+
+From then on the command runs an agent's reads by itself, with no window involved, in a transaction that is always rolled back. It still asks for anything that can write or run a procedure, and on any database not known to be for development (`APP_ENV` of `local`, `dev` or `test`, or `"production": false`). It uses the project's first connection. What it ran is in `~/.config/herdr-app/data/sqlserver/agents.log`.
+
+Know what you are turning on: the agent reads whatever that login can, and the rows go to the agent's model. A login with only read access to a development database is the safest. The setting is yours, in Herdr's folder: a project can't turn it on. The password still isn't shown to the agent; only `runner.ps1` reads it.
 
 ## For other mods
 
@@ -109,7 +119,7 @@ The console of that project shows the query, who asks and why. You run it, open 
 - pure modules, with tests: `sql.js` (batches, statements, what writes), `complete.js` (suggestions), `catalog.js` (what the database has), `script.js` (SQL from tables, procedures and rows), `grid.js` (sort, filter), `diff.js`, `plan.js`, `config.js`, `format.js`, `history.js`;
 - `runner.ps1`: connects, runs, answers JSON.
 
-`bin/sqlserver.js` is the agents' command.
+`bin/sqlserver.js` is the agents' command; `bin/direct.js` runs the reads you allowed.
 
 ```sh
 npm test                                              # the pure modules

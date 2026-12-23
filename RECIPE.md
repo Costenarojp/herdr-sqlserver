@@ -49,7 +49,7 @@ A commit is all or nothing. When a batch, or a procedure it calls, ends the tran
 
 **Saved:** `Ctrl+S` writes `.herdr/sql/<name>.sql`; it refuses when the file changed since it was opened. Double-click a tab to rename it. **History:** the last 200 queries of the project, without results; closing a tab keeps its text there.
 
-**Agents:** with one agent in the space, **Send** goes straight to it; otherwise a list. It gets the query and the first 20 rows (up to 200 picked ones), or the error. The other way, `sqlserver ask --why "…" < query.sql` puts a request in the console of that folder's project and waits; it prints the rows (exit 0), the refusal (1) or the error (2), or stops waiting (3).
+**Agents:** with one agent in the space, **Send** goes straight to it; otherwise a list. It gets the query and the first 20 rows (up to 200 picked ones), or the error. The other way, `sqlserver ask --why "…" < query.sql` puts a request in the console of that folder's project and waits; it prints the rows (exit 0), the refusal (1) or the error (2), or stops waiting (3). After the person runs `sqlserver allow reads`, reads on development databases run right there, always rolled back, without the console; the rest still asks.
 
 ## Built from
 
